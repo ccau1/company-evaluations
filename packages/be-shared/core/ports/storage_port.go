@@ -1,0 +1,12 @@
+package ports
+
+import (
+	"context"
+	"io"
+)
+
+type FileStoragePort interface {
+	Save(ctx context.Context, key string, r io.Reader) (int64, error)
+	Open(ctx context.Context, key string) (io.ReadCloser, error)
+	Delete(ctx context.Context, key string) error
+}

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en" data-theme="dark" class="h-full bg-slate-950 text-slate-100 antialiased">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!--app-head-->
+    <script>
+      (function () {
+        try {
+          var schemes = { light: "light", sand: "light", nordic: "light", dark: "dark", obsidian: "dark" };
+          var saved = localStorage.getItem("procureai_theme");
+          if (saved && schemes[saved]) {
+            document.documentElement.setAttribute("data-theme", saved);
+            document.documentElement.style.colorScheme = schemes[saved];
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body class="h-full">
+    <div id="root" class="min-h-full"><!--app-html--></div>
+    <!--initial-state-->
+    <script type="module" src="/src/entry-client.tsx"></script>
+  </body>
+</html>

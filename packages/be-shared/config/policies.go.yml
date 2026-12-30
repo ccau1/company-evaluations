@@ -1,0 +1,120 @@
+Version: "2024-06-01"
+Policies:
+  - PolicyName: ViewerPolicy
+    PolicyDocument:
+      Statement:
+        - Sid: ViewerReadAccess
+          Effect: Allow
+          Action:
+            - "eval:org:read"
+            - "eval:team:read"
+            - "eval:client:read"
+            - "eval:contract:read"
+            - "eval:sector:read"
+            - "eval:rule:read"
+            - "eval:procurement:read"
+            - "eval:company:read"
+            - "eval:evaluation:read"
+            - "eval:note:read"
+            - "eval:meeting:read"
+            - "eval:file:read"
+            - "eval:share:read"
+            - "eval:model:read"
+          Resource: "*"
+
+  - PolicyName: AnalystPolicy
+    PolicyDocument:
+      Statement:
+        - Sid: AnalystReadAndEvaluate
+          Effect: Allow
+          Action:
+            - "eval:org:read"
+            - "eval:team:read"
+            - "eval:client:read"
+            - "eval:contract:read"
+            - "eval:sector:read"
+            - "eval:rule:read"
+            - "eval:procurement:read"
+            - "eval:company:read"
+            - "eval:company:create"
+            - "eval:company:update"
+            - "eval:company:advanceStage"
+            - "eval:evaluation:read"
+            - "eval:evaluation:run"
+            - "eval:note:*"
+            - "eval:meeting:*"
+            - "eval:file:read"
+            - "eval:file:upload"
+            - "eval:model:read"
+          Resource: "*"
+        - Sid: AnalystNoDestructiveOrAdmin
+          Effect: Deny
+          Action:
+            - "eval:client:delete"
+            - "eval:procurement:delete"
+            - "eval:org:manage"
+            - "eval:org:delete"
+            - "eval:rbac:*"
+            - "eval:model:manage"
+          Resource: "*"
+
+  - PolicyName: ClientManagerPolicy
+    PolicyDocument:
+      Statement:
+        - Sid: ClientManagerScopedManagement
+          Effect: Allow
+          Action:
+            - "eval:org:read"
+            - "eval:team:read"
+            - "eval:client:read"
+            - "eval:client:create"
+            - "eval:client:update"
+            - "eval:contract:*"
+            - "eval:sector:read"
+            - "eval:rule:read"
+            - "eval:procurement:*"
+            - "eval:company:*"
+            - "eval:evaluation:read"
+            - "eval:evaluation:run"
+            - "eval:note:*"
+            - "eval:meeting:*"
+            - "eval:file:*"
+            - "eval:share:*"
+            - "eval:model:read"
+          Resource: "scoped:assigned_clients_and_teams"
+        - Sid: ClientManagerNoOrgOrRBACAdmin
+          Effect: Deny
+          Action:
+            - "eval:client:delete"
+            - "eval:org:manage"
+            - "eval:org:delete"
+            - "eval:team:manage"
+            - "eval:rbac:*"
+            - "eval:sector:manage"
+            - "eval:rule:manageBase"
+            - "eval:model:manage"
+          Resource: "*"
+
+  - PolicyName: OrgAdminPolicy
+    PolicyDocument:
+      Statement:
+        - Sid: OrgAdminFullWithinOrg
+          Effect: Allow
+          Action:
+            - "eval:*"
+          Resource: "*"
+        - Sid: OrgAdminNoPlatformSuperAdmin
+          Effect: Deny
+          Action:
+            - "eval:role:assignSuperAdmin"
+            - "eval:system:config"
+          Resource: "*"
+
+  - PolicyName: SuperAdminPolicy
+    PolicyDocument:
+      Statement:
+        - Sid: SuperAdminUnrestricted
+          Effect: Allow
+          Action:
+            - "*"
+          Resource: "*"
