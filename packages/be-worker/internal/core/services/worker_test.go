@@ -144,5 +144,98 @@ func TestWorkerOrchestratorClaimsBatchCompiles4AgentPodAndWritesDossier(t *testi
 	if debateDone.Status != domain.EvalStatusCompleted || debateDone.DebateRoundsExecuted != 2 {
 		t.Fatalf("expected COMPLETED bounded debate in 2 rounds, got status=%s rounds=%d", debateDone.Status, debateDone.DebateRoundsExecuted)
 	}
+
+	// Test 3: Autonomous AI Company Research & Stat Discovery (Intake with only Name, Website, Country)
+	compBare := &domain.CandidateCompany{
+		ID:            "cmp_bare_1",
+		OrgID:         org.ID,
+		ProcurementID: proc.ID,
+		SectorID:      sec.ID,
+		Name:          "CloudScale Cryptography",
+		Website:       "https://cloudscale.io",
+		Country:       "US",
+	}
+	if err := store.CreateCandidateCompany(ctx, compBare); err != nil {
+		t.Fatal(err)
+	}
+	evBare := &domain.EvaluationRun{
+		ID:            "evl_bare_1",
+		OrgID:         org.ID,
+		ProcurementID: proc.ID,
+		CompanyID:     compBare.ID,
+		Status:        domain.EvalStatusPending,
+	}
+	_ = store.CreateEvaluationRun(ctx, evBare)
+
+	if processed, err := orch.ProcessNextBatch(ctx, "worker-pod-gamma", 3); err != nil || processed != 1 {
+		t.Fatalf("expected 1 bare company evaluation processed, got %d (err=%v)", processed, err)
+	}
+
+	enrichedComp, err := store.CandidateCompanyByID(ctx, org.ID, compBare.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enrichedComp.EstimatedDebtToEquity == nil {
+		t.Errorf("expected AI to discover and populate EstimatedDebtToEquity")
+	}
+	if enrichedComp.EstimatedRunwayMonths == nil {
+		t.Errorf("expected AI to discover and populate EstimatedRunwayMonths")
+	}
+	if enrichedComp.YearsInMarket == nil {
+		t.Errorf("expected AI to discover and populate YearsInMarket")
+	}
+	if len(enrichedComp.ComplianceCertifications) == 0 {
+		t.Errorf("expected AI to discover and populate ComplianceCertifications")
+	}
+	if enrichedComp.BackingSummary == "" {
+		t.Errorf("expected AI to discover and populate BackingSummary")
+	}
+	if enrichedComp.LatestScore == nil || *enrichedComp.LatestScore <= 0 {
+		t.Errorf("expected populated latest_score on company record")
+	}
+
+	// Test 4: Autonomous Sector Classification from User's Multiline Product Description
+	paymentsSec := &domain.Sector{
+		ID:          "sec_payments_" + org.ID,
+		OrgID:       org.ID,
+		Name:        "Payments & Real-Time Settlement Rails",
+		Slug:        "payments-settlement",
+		Description: "Payment gateways, card issuing, ISO 20022 messaging, and real-time settlement networks.",
+	}
+	_ = store.UpsertSector(ctx, paymentsSec)
+
+	compUnclassified := &domain.CandidateCompany{
+		ID:                "cmp_unclass_1",
+		OrgID:             org.ID,
+		ProcurementID:     proc.ID,
+		Name:              "Stripe Global Gateway",
+		Country:           "US",
+		Website:           "https://stripe.com",
+		AdditionalContext: "We are procuring their real-time card checkout payment gateway and SEPA instant settlement API for our EU marketplace.",
+	}
+	if err := store.CreateCandidateCompany(ctx, compUnclassified); err != nil {
+		t.Fatal(err)
+	}
+
+	evUnclass := &domain.EvaluationRun{
+		ID:            "evl_unclass_1",
+		OrgID:         org.ID,
+		ProcurementID: proc.ID,
+		CompanyID:     compUnclassified.ID,
+		Status:        domain.EvalStatusPending,
+	}
+	_ = store.CreateEvaluationRun(ctx, evUnclass)
+
+	if processed, err := orch.ProcessNextBatch(ctx, "worker-pod-delta", 3); err != nil || processed != 1 {
+		t.Fatalf("expected 1 unclassified evaluation processed, got %d (err=%v)", processed, err)
+	}
+
+	classifiedComp, err := store.CandidateCompanyByID(ctx, org.ID, compUnclassified.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if classifiedComp.SectorID != paymentsSec.ID || classifiedComp.SectorName != paymentsSec.Name {
+		t.Fatalf("expected AI to classify into payments sector %s, got sectorID=%s sectorName=%s", paymentsSec.Name, classifiedComp.SectorID, classifiedComp.SectorName)
+	}
 	_ = time.Second
 }

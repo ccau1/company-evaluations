@@ -72,7 +72,21 @@ func SupportedProviders() []ProviderDefinition {
 			Name:            "Google Gemini (OpenAI-compatible)",
 			Category:        ProviderCategoryAPI,
 			DefaultBaseURL:  "https://generativelanguage.googleapis.com/v1beta/openai",
-			SupportedModels: []string{"gemini-2.5-pro", "gemini-2.5-flash"},
+			SupportedModels: []string{"gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash", "gemini-1.5-pro"},
+		},
+		{
+			ID:              "grok",
+			Name:            "xAI Grok (OpenAI-compatible)",
+			Category:        ProviderCategoryAPI,
+			DefaultBaseURL:  "https://api.x.ai/v1",
+			SupportedModels: []string{"grok-2-latest", "grok-2-vision-latest", "grok-beta", "grok-3"},
+		},
+		{
+			ID:              "copilot-api",
+			Name:            "GitHub Copilot / Azure AI (OpenAI-compatible)",
+			Category:        ProviderCategoryAPI,
+			DefaultBaseURL:  "https://models.inference.ai.azure.com",
+			SupportedModels: []string{"gpt-4o", "gpt-4o-mini", "o3-mini", "claude-3.5-sonnet"},
 		},
 		{
 			ID:              "ollama",
@@ -99,12 +113,30 @@ func SupportedProviders() []ProviderDefinition {
 			Name:            "Gemini CLI",
 			Category:        ProviderCategoryCLI,
 			DefaultCommand:  "gemini",
-			SupportedModels: []string{"gemini-2.5-pro", "gemini-2.5-flash"},
+			SupportedModels: []string{"gemini-2.5-flash", "gemini-2.5-pro", "auto"},
+		},
+		{
+			ID:              "grok-cli",
+			Name:            "Grok CLI",
+			Category:        ProviderCategoryCLI,
+			DefaultCommand:  "grok",
+			SupportedModels: []string{"grok-2-latest", "grok-beta", "grok-3"},
+		},
+		{
+			ID:              "copilot-cli",
+			Name:            "GitHub Copilot CLI",
+			Category:        ProviderCategoryCLI,
+			DefaultCommand:  "copilot",
+			SupportedModels: []string{"auto", "gpt-4o", "claude-3.5-sonnet", "o3-mini"},
 		},
 	}
 }
 
 func IsCLIProvider(provider string) bool {
+	switch provider {
+	case "copilot", "copilot-cli", "gemini-cli", "grok-cli", "claude-code-cli":
+		return true
+	}
 	for _, p := range SupportedProviders() {
 		if p.ID == provider {
 			return p.Category == ProviderCategoryCLI

@@ -516,11 +516,36 @@ func (p *pdfBuilder) renderMarkdownBlock(md string) {
 			continue
 		}
 		switch {
-		case strings.HasPrefix(line, "### "), strings.HasPrefix(line, "## "), strings.HasPrefix(line, "# "):
-			clean := cleanMarkdownInline(strings.TrimLeft(line, "# "))
+		case strings.HasPrefix(line, "# "):
+			clean := cleanMarkdownInline(strings.TrimPrefix(line, "# "))
+			p.ensureSpace(22)
+			p.drawText("F2", 11.0, p.marginX+4, p.curY, 0.10, 0.15, 0.35, clean)
+			p.curY -= 15.0
+		case strings.HasPrefix(line, "## "):
+			clean := cleanMarkdownInline(strings.TrimPrefix(line, "## "))
+			p.ensureSpace(20)
+			p.drawText("F2", 10.2, p.marginX+4, p.curY, 0.12, 0.18, 0.38, clean)
+			p.curY -= 14.0
+		case strings.HasPrefix(line, "### "):
+			clean := cleanMarkdownInline(strings.TrimPrefix(line, "### "))
 			p.ensureSpace(18)
 			p.drawText("F2", 9.6, p.marginX+4, p.curY, 0.14, 0.20, 0.42, clean)
 			p.curY -= 13.5
+		case strings.HasPrefix(line, "#### "):
+			clean := cleanMarkdownInline(strings.TrimPrefix(line, "#### "))
+			p.ensureSpace(16)
+			p.drawText("F2", 9.0, p.marginX+4, p.curY, 0.18, 0.24, 0.46, clean)
+			p.curY -= 12.5
+		case strings.HasPrefix(line, "##### "), strings.HasPrefix(line, "###### "):
+			clean := cleanMarkdownInline(strings.TrimLeft(line, "# "))
+			p.ensureSpace(15)
+			p.drawText("F2", 8.5, p.marginX+4, p.curY, 0.22, 0.28, 0.50, clean)
+			p.curY -= 12.0
+		case strings.HasPrefix(line, "#"):
+			clean := cleanMarkdownInline(strings.TrimLeft(line, "# "))
+			p.ensureSpace(15)
+			p.drawText("F2", 8.5, p.marginX+4, p.curY, 0.22, 0.28, 0.50, clean)
+			p.curY -= 12.0
 		case strings.HasPrefix(line, "- "), strings.HasPrefix(line, "* "):
 			p.writeBullet(strings.TrimSpace(line[2:]), 0.20, 0.30, 0.60)
 		case strings.HasPrefix(line, "> "):

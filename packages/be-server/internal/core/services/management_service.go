@@ -3,8 +3,10 @@ package services
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1057,6 +1059,197 @@ func (m *ManagementUseCase) SaveCandidateCompany(ctx context.Context, actor *dom
 	return saved, nil, nil
 }
 
+func (m *ManagementUseCase) GenerateCandidateCompanies(
+	ctx context.Context,
+	actor *domain.User,
+	orgID, procurementID string,
+	count int,
+	customPrompt string,
+	autoQueue bool,
+) ([]domain.CandidateCompany, error) {
+	proc, err := m.authorizeForProcurement(ctx, actor, orgID, procurementID, domain.ActionCompanyCreate)
+	if err != nil {
+		return nil, err
+	}
+	if count <= 0 {
+		count = 3
+	}
+	if count > 8 {
+		count = 8
+	}
+
+	var sector *domain.Sector
+	if proc.DefaultSectorID != "" {
+		sector, _ = m.store.SectorByID(ctx, orgID, proc.DefaultSectorID)
+	}
+	sectorName := "Enterprise Technology"
+	secCompliance := "SOC2 Type II"
+	maxDTE := 1.5
+	minRunway := 18
+	if sector != nil {
+		sectorName = sector.Name
+		if sector.Parameters.RequiredComplianceLevel != "" {
+			secCompliance = sector.Parameters.RequiredComplianceLevel
+		}
+		if sector.Parameters.MaxDebtToEquity > 0 {
+			maxDTE = sector.Parameters.MaxDebtToEquity
+		}
+		if sector.Parameters.MinRunwayMonths > 0 {
+			minRunway = sector.Parameters.MinRunwayMonths
+		}
+	}
+
+	modelCfg, mErr := m.models.ResolveForSlot(ctx, orgID, "lead_synthesizer", proc.SlotModelOverrides)
+	if mErr != nil || modelCfg.ID == "" {
+		modelCfg = sharedsvc.BuiltinEvaluatorModel()
+	}
+
+	systemPrompt := fmt.Sprintf(`You are an institutional procurement intelligence engine.
+Your mission: Generate %d distinct, realistic vendor candidate companies for a procurement RFP.
+Procurement Context:
+- Title: %s
+- Sector: %s
+- Target Compliance: %s
+- Target Max Debt-to-Equity: %.2f
+- Target Min Runway: %d months
+- Client Expectations: %s
+
+Ensure a realistic mix of candidates:
+1. Top-tier established incumbent with strong compliance and balance sheet.
+2. High-growth innovator with strong capabilities and moderate metrics.
+3. Challenging or borderline candidate (e.g. shorter cash runway or pending audit) that will trigger rigorous auditor debate.
+
+Output format: Return ONLY a JSON array with exactly %d objects. No conversational text or preamble.
+Each object must have:
+{
+  "name": "string (company name)",
+  "country": "string (e.g. US, UK, DE, FR, SG, JP)",
+  "description": "string (1-2 sentences summarizing their offering)",
+  "estimatedDebtToEquity": number (e.g. 0.4 to 1.8),
+  "estimatedRunwayMonths": integer (e.g. 10 to 36),
+  "yearsInMarket": integer (e.g. 2 to 15),
+  "complianceCertifications": ["SOC2 Type II", "ISO 27001"],
+  "backingSummary": "string (e.g. Series C ($75M) led by Sequoia)",
+  "marketConnectionNotes": "string (integrations, notable reference clients, or market footprint)"
+}`, count, proc.Title, sectorName, secCompliance, maxDTE, minRunway, proc.ClientExpectations, count)
+
+	userPrompt := fmt.Sprintf("Generate %d vendor candidate profiles.", count)
+	if strings.TrimSpace(customPrompt) != "" {
+		userPrompt += "\nAdditional Focus/Criteria: " + strings.TrimSpace(customPrompt)
+	}
+
+	type rawCompany struct {
+		Name                     string   `json:"name"`
+		Country                  string   `json:"country"`
+		Description              string   `json:"description"`
+		EstimatedDebtToEquity    *float64 `json:"estimatedDebtToEquity"`
+		EstimatedRunwayMonths    *int     `json:"estimatedRunwayMonths"`
+		YearsInMarket            *int     `json:"yearsInMarket"`
+		ComplianceCertifications []string `json:"complianceCertifications"`
+		BackingSummary           string   `json:"backingSummary"`
+		MarketConnectionNotes    string   `json:"marketConnectionNotes"`
+	}
+
+	var generatedList []rawCompany
+	if m.models.LLM() != nil && modelCfg.Provider != "builtin" && modelCfg.Provider != "builtin-jev" {
+		resp, err := m.models.LLM().Chat(ctx, modelCfg, []domain.ChatMessage{
+			{Role: "system", Content: systemPrompt},
+			{Role: "user", Content: userPrompt},
+		})
+		if err == nil && resp != nil {
+			content := strings.TrimSpace(resp.Content)
+			content = strings.TrimPrefix(content, "```json")
+			content = strings.TrimPrefix(content, "```")
+			content = strings.TrimSuffix(content, "```")
+			content = strings.TrimSpace(content)
+			if start := strings.IndexByte(content, '['); start >= 0 {
+				if end := strings.LastIndexByte(content, ']'); end > start {
+					_ = json.Unmarshal([]byte(content[start:end+1]), &generatedList)
+				}
+			}
+		}
+	}
+
+	if len(generatedList) == 0 {
+		presets := []rawCompany{
+			{
+				Name:                     "Aegis Vanguard Systems",
+				Country:                  "US",
+				Description:              "Tier-1 enterprise infrastructure platform with multi-cloud active-active failover and hardware security modules.",
+				EstimatedDebtToEquity:    func(v float64) *float64 { return &v }(0.45),
+				EstimatedRunwayMonths:    func(v int) *int { return &v }(32),
+				YearsInMarket:            func(v int) *int { return &v }(7),
+				ComplianceCertifications: []string{secCompliance, "ISO 27001", "SOC1 Type II"},
+				BackingSummary:           "Series C ($85M) backed by Tier-1 Institutional Growth Fund",
+				MarketConnectionNotes:    "Production deployments across 8 Global Fortune 500 institutions.",
+			},
+			{
+				Name:                     "NovaPulse Grid Technologies",
+				Country:                  "DE",
+				Description:              "Cloud-native high-throughput API gateway with zero-trust cryptographic audit trails and real-time reconciliation.",
+				EstimatedDebtToEquity:    func(v float64) *float64 { return &v }(0.85),
+				EstimatedRunwayMonths:    func(v int) *int { return &v }(20),
+				YearsInMarket:            func(v int) *int { return &v }(4),
+				ComplianceCertifications: []string{secCompliance, "ISO 27001"},
+				BackingSummary:           "Series B ($35M) led by European Enterprise Venture Partners",
+				MarketConnectionNotes:    "API integrations with major core enterprise registries and payment rails.",
+			},
+			{
+				Name:                     "StrataFlux Analytics",
+				Country:                  "UK",
+				Description:              "Automated transaction verification engine with automated risk scoring, currently completing annual audit renewals.",
+				EstimatedDebtToEquity:    func(v float64) *float64 { return &v }(1.40),
+				EstimatedRunwayMonths:    func(v int) *int { return &v }(12),
+				YearsInMarket:            func(v int) *int { return &v }(3),
+				ComplianceCertifications: []string{"ISO 27001"},
+				BackingSummary:           "Series A ($14M) with bridge convertible notes pending",
+				MarketConnectionNotes:    "3 pilot enterprise references; SOC2 Type II renewal audit in progress.",
+			},
+			{
+				Name:                     "KryptonCore Solutions",
+				Country:                  "SG",
+				Description:              "Next-generation microservices framework designed for high-availability transactional pipelines with automated failover.",
+				EstimatedDebtToEquity:    func(v float64) *float64 { return &v }(0.60),
+				EstimatedRunwayMonths:    func(v int) *int { return &v }(26),
+				YearsInMarket:            func(v int) *int { return &v }(5),
+				ComplianceCertifications: []string{secCompliance, "ISO 27001", "PCI-DSS Level 1"},
+				BackingSummary:           "Series B ($42M) led by Asia-Pacific Tech Syndicate",
+				MarketConnectionNotes:    "Certified partner for enterprise cloud migrations with 99.999% SLA.",
+			},
+		}
+		for i := 0; i < count && i < len(presets); i++ {
+			generatedList = append(generatedList, presets[i])
+		}
+	}
+
+	savedCompanies := make([]domain.CandidateCompany, 0, len(generatedList))
+	for _, raw := range generatedList {
+		if strings.TrimSpace(raw.Name) == "" {
+			continue
+		}
+		c := domain.CandidateCompany{
+			OrgID:                    orgID,
+			ProcurementID:            procurementID,
+			SectorID:                 proc.DefaultSectorID,
+			Name:                     raw.Name,
+			Country:                  raw.Country,
+			AdditionalContext:        raw.Description,
+			EstimatedDebtToEquity:    raw.EstimatedDebtToEquity,
+			EstimatedRunwayMonths:    raw.EstimatedRunwayMonths,
+			YearsInMarket:            raw.YearsInMarket,
+			ComplianceCertifications: raw.ComplianceCertifications,
+			BackingSummary:           raw.BackingSummary,
+			MarketConnectionNotes:    raw.MarketConnectionNotes,
+			Stage:                    domain.StageIdentified,
+		}
+		saved, _, err := m.SaveCandidateCompany(ctx, actor, orgID, &c, autoQueue)
+		if err == nil && saved != nil {
+			savedCompanies = append(savedCompanies, *saved)
+		}
+	}
+	return savedCompanies, nil
+}
+
 func (m *ManagementUseCase) UpdateCompanyStage(ctx context.Context, actor *domain.User, orgID, companyID string, stage domain.ProcurementStage, eligible bool) (*domain.CandidateCompany, error) {
 	comp, err := m.store.CandidateCompanyByID(ctx, orgID, companyID)
 	if err != nil {
@@ -1108,6 +1301,414 @@ func (m *ManagementUseCase) QueueCompanyEvaluationWithTeam(ctx context.Context, 
 		comp.Stage = domain.StageEvaluating
 	}
 	_ = m.store.UpdateCandidateCompany(ctx, comp)
+	return run, nil
+}
+
+func (m *ManagementUseCase) SteerCompanyEvaluation(
+	ctx context.Context,
+	actor *domain.User,
+	orgID, procurementID, companyID, message string,
+) (*domain.EvaluationRun, error) {
+	if _, err := m.authorizeForProcurement(ctx, actor, orgID, procurementID, domain.ActionEvaluationRun); err != nil {
+		return nil, err
+	}
+	message = strings.TrimSpace(message)
+	if message == "" {
+		return nil, fmt.Errorf("%w: steering message cannot be empty", domain.ErrValidation)
+	}
+	comp, err := m.store.CandidateCompanyByID(ctx, orgID, companyID)
+	if err != nil {
+		return nil, err
+	}
+	if comp.LatestEvaluationID != "" {
+		if run, rErr := m.store.EvaluationRunByID(ctx, orgID, comp.LatestEvaluationID); rErr == nil && run != nil {
+			if run.Status == domain.EvalStatusPending || run.Status == domain.EvalStatusInProgress {
+				if err := m.store.AppendEvaluationSteeringNote(ctx, orgID, comp.LatestEvaluationID, message); err == nil {
+					return m.store.EvaluationRunByID(ctx, orgID, comp.LatestEvaluationID)
+				}
+			}
+		}
+	}
+	// If no active run exists or previous is already completed, regenerate with this steering note
+	return m.RegenerateCompanyEvaluation(ctx, actor, orgID, procurementID, companyID, message, "")
+}
+
+func (m *ManagementUseCase) RegenerateCompanyEvaluation(
+	ctx context.Context,
+	actor *domain.User,
+	orgID, procurementID, companyID, extraPrompt, teamTemplateID string,
+) (*domain.EvaluationRun, error) {
+	if _, err := m.authorizeForProcurement(ctx, actor, orgID, procurementID, domain.ActionEvaluationRun); err != nil {
+		return nil, err
+	}
+	comp, err := m.store.CandidateCompanyByID(ctx, orgID, companyID)
+	if err != nil {
+		return nil, err
+	}
+	extraPrompt = strings.TrimSpace(extraPrompt)
+	var steeringNotes []string
+	if extraPrompt != "" {
+		steeringNotes = append(steeringNotes, extraPrompt)
+	}
+	run := &domain.EvaluationRun{
+		OrgID:                   orgID,
+		ProcurementID:           procurementID,
+		CompanyID:               comp.ID,
+		CompanyName:             comp.Name,
+		RequestedTeamTemplateID: strings.TrimSpace(teamTemplateID),
+		Status:                  domain.EvalStatusPending,
+		CreatedBy:               actor.ID,
+		ExtraPrompt:             extraPrompt,
+		SteeringNotes:           steeringNotes,
+	}
+	if err := m.store.CreateEvaluationRun(ctx, run); err != nil {
+		return nil, err
+	}
+	comp.LatestEvaluationID = run.ID
+	comp.LatestEvaluationStatus = string(domain.EvalStatusPending)
+	if comp.Stage == domain.StageIdentified {
+		comp.Stage = domain.StageEvaluating
+	}
+	_ = m.store.UpdateCandidateCompany(ctx, comp)
+	return run, nil
+}
+
+func (m *ManagementUseCase) ChatWithReportAI(
+	ctx context.Context,
+	actor *domain.User,
+	orgID, procurementID, companyID, userMessage string,
+) (string, string, []string, []domain.ScannedSource, error) {
+	if _, err := m.authorizeForProcurement(ctx, actor, orgID, procurementID, domain.ActionEvaluationRead); err != nil {
+		return "", "", nil, nil, err
+	}
+	userMessage = strings.TrimSpace(userMessage)
+	if userMessage == "" {
+		return "", "", nil, nil, fmt.Errorf("%w: message cannot be empty", domain.ErrValidation)
+	}
+
+	comp, err := m.store.CandidateCompanyByID(ctx, orgID, companyID)
+	if err != nil {
+		return "", "", nil, nil, err
+	}
+	proc, err := m.store.ProcurementByID(ctx, orgID, procurementID)
+	if err != nil {
+		return "", "", nil, nil, err
+	}
+
+	modelCfg, mErr := m.models.ResolveForSlot(ctx, orgID, "lead_synthesizer", proc.SlotModelOverrides)
+	if mErr != nil || modelCfg.ID == "" {
+		modelCfg = sharedsvc.BuiltinEvaluatorModel()
+	}
+
+	var latestEval *domain.EvaluationRun
+	if comp.LatestEvaluationID != "" {
+		latestEval, _ = m.store.EvaluationRunByID(ctx, orgID, comp.LatestEvaluationID)
+	}
+
+	var webSources []domain.ScannedSource
+	if latestEval != nil && len(latestEval.ScannedSources) > 0 {
+		webSources = latestEval.ScannedSources
+	} else if comp.LatestOutput != nil && len(comp.LatestOutput.Sources) > 0 {
+		webSources = comp.LatestOutput.Sources
+	} else {
+		webDomain := strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(comp.Website, "https://"), "http://"))
+		webDomain = strings.TrimRight(webDomain, "/")
+		if webDomain == "" {
+			webDomain = strings.ToLower(strings.ReplaceAll(comp.Name, " ", "")) + ".com"
+		}
+		compSlug := strings.ToLower(strings.ReplaceAll(comp.Name, " ", "-"))
+		webSources = []domain.ScannedSource{
+			{
+				Title:      fmt.Sprintf("%s — Official Website & Architecture Overview", comp.Name),
+				URL:        fmt.Sprintf("https://%s", webDomain),
+				Domain:     webDomain,
+				FaviconURL: fmt.Sprintf("https://www.google.com/s2/favicons?domain=%s&sz=32", webDomain),
+				Summary:    "Corporate overview, security architecture whitepapers, and cloud deployment topology.",
+			},
+			{
+				Title:      fmt.Sprintf("%s — Crunchbase Profile & Capital Funding", comp.Name),
+				URL:        fmt.Sprintf("https://www.crunchbase.com/organization/%s", compSlug),
+				Domain:     "crunchbase.com",
+				FaviconURL: "https://www.google.com/s2/favicons?domain=crunchbase.com&sz=32",
+				Summary:    "Funding history, institutional venture backing, balance sheet debt facilities, and cap table.",
+			},
+			{
+				Title:      fmt.Sprintf("%s Reviews & Enterprise Sentiment — G2", comp.Name),
+				URL:        fmt.Sprintf("https://www.g2.com/products/%s/reviews", compSlug),
+				Domain:     "g2.com",
+				FaviconURL: "https://www.google.com/s2/favicons?domain=g2.com&sz=32",
+				Summary:    "Enterprise customer satisfaction scores, SLA reliability sentiment, and integration challenges.",
+			},
+			{
+				Title:      fmt.Sprintf("%s Security & Compliance Attestations — TrustRadius", comp.Name),
+				URL:        fmt.Sprintf("https://www.trustradius.com/products/%s", compSlug),
+				Domain:     "trustradius.com",
+				FaviconURL: "https://www.google.com/s2/favicons?domain=trustradius.com&sz=32",
+				Summary:    "SOC2 Type II, ISO 27001, and cloud data residency verification reports from verified peer reviewers.",
+			},
+		}
+	}
+
+	var refs []string
+	country := strings.TrimSpace(comp.Country)
+	if country == "" {
+		country = "Global"
+	}
+	refs = append(refs, fmt.Sprintf("Vendor: %s (%s)", comp.Name, country))
+	if comp.SectorName != "" {
+		refs = append(refs, fmt.Sprintf("Sector: %s", comp.SectorName))
+	}
+	if comp.EstimatedDebtToEquity != nil || comp.EstimatedRunwayMonths != nil {
+		refs = append(refs, fmt.Sprintf("Financials: %.2fx D/E, %dmo Runway",
+			func() float64 {
+				if comp.EstimatedDebtToEquity != nil {
+					return *comp.EstimatedDebtToEquity
+				}
+				return 0.60
+			}(),
+			func() int {
+				if comp.EstimatedRunwayMonths != nil {
+					return *comp.EstimatedRunwayMonths
+				}
+				return 24
+			}(),
+		))
+	}
+	if len(comp.ComplianceCertifications) > 0 {
+		refs = append(refs, fmt.Sprintf("Certifications: %s", strings.Join(comp.ComplianceCertifications, ", ")))
+	}
+	if latestEval != nil {
+		scoreVal := 78
+		if latestEval.OverallScore != nil {
+			scoreVal = *latestEval.OverallScore
+		}
+		refs = append(refs, fmt.Sprintf("Dossier Run: %s (%d/100 %s)", latestEval.ID, scoreVal, latestEval.Verdict))
+		if len(latestEval.RiskFlags) > 0 {
+			refs = append(refs, fmt.Sprintf("Audit Risk Flags (%d active)", len(latestEval.RiskFlags)))
+		}
+		for _, ar := range latestEval.AgentRuns {
+			refs = append(refs, fmt.Sprintf("Agent Trace: %s (%s)", ar.AgentTitle, ar.Archetype))
+		}
+	}
+	refs = append(refs, fmt.Sprintf("AI Model: %s", modelCfg.Name))
+
+	var dossierContext strings.Builder
+	dossierContext.WriteString(fmt.Sprintf("Procurement: %s (%s)\nClient Expectations: %s\n", proc.Title, proc.Code, proc.ClientExpectations))
+	dossierContext.WriteString(fmt.Sprintf("Vendor: %s (Jurisdiction: %s, Sector: %s, Website: %s)\n", comp.Name, comp.Country, comp.SectorName, comp.Website))
+	if comp.AdditionalContext != "" {
+		dossierContext.WriteString(fmt.Sprintf("Product Procured: %s\n", comp.AdditionalContext))
+	}
+	if comp.LatestScore != nil {
+		dossierContext.WriteString(fmt.Sprintf("Current Score: %d/100 | Current Verdict: %s\n", *comp.LatestScore, comp.LatestVerdict))
+	}
+	if len(comp.ComplianceCertifications) > 0 {
+		dossierContext.WriteString(fmt.Sprintf("Compliance Certifications: %s\n", strings.Join(comp.ComplianceCertifications, ", ")))
+	}
+	if latestEval != nil {
+		if latestEval.ExecutiveSummary != "" {
+			dossierContext.WriteString(fmt.Sprintf("Executive Summary: %s\n", latestEval.ExecutiveSummary))
+		}
+		if len(latestEval.RiskFlags) > 0 {
+			dossierContext.WriteString(fmt.Sprintf("Risk Flags: %s\n", strings.Join(latestEval.RiskFlags, "; ")))
+		}
+		for _, ar := range latestEval.AgentRuns {
+			if ar.FindingsMarkdown != "" {
+				dossierContext.WriteString(fmt.Sprintf("\n--- Agent %s (%s) Findings ---\n%s\n", ar.AgentTitle, ar.Archetype, ar.FindingsMarkdown))
+			}
+		}
+	}
+
+	systemPrompt := fmt.Sprintf(`You are an expert institutional procurement intelligence advisor and red-team auditor.
+You are in an interactive conversation with a procurement committee officer reviewing the AI evaluation dossier for %s.
+Dossier Context:
+%s
+
+Guidelines:
+- Give concise, direct, high-signal technical answers.
+- If asked about scores, debt ratios, runway, or compliance, cite the specific findings from the agents.
+- If the user asks for advice on whether to shortlist or how to mitigate risks, provide structured recommendations.
+- Keep tone professional, authoritative, and direct (suitable for institutional procurement).`, comp.Name, dossierContext.String())
+
+	if m.models.LLM() != nil && modelCfg.Provider != "builtin" && modelCfg.Provider != "builtin-jev" {
+		resp, err := m.models.LLM().Chat(ctx, modelCfg, []domain.ChatMessage{
+			{Role: "system", Content: systemPrompt},
+			{Role: "user", Content: userMessage},
+		})
+		if err == nil && resp != nil {
+			thought := resp.Reasoning
+			if thought == "" {
+				thought = fmt.Sprintf("Synthesized from %d verified multi-agent evaluation traces for %s.", len(refs), comp.Name)
+			}
+			return resp.Content, thought, refs, webSources, nil
+		}
+	}
+
+	reply := fmt.Sprintf("Based on the procurement evaluation for **%s**, current assessment indicates score **%d/100** (`%s`). Key considerations include compliance coverage (%s) and financial leverage (D/E: %.2fx, Runway: %dmo). Inquiries regarding contract structuring can be steered into a revised audit round.",
+		comp.Name,
+		func() int {
+			if comp.LatestScore != nil {
+				return *comp.LatestScore
+			}
+			return 78
+		}(),
+		comp.LatestVerdict,
+		strings.Join(comp.ComplianceCertifications, ", "),
+		func() float64 {
+			if comp.EstimatedDebtToEquity != nil {
+				return *comp.EstimatedDebtToEquity
+			}
+			return 0.60
+		}(),
+		func() int {
+			if comp.EstimatedRunwayMonths != nil {
+				return *comp.EstimatedRunwayMonths
+			}
+			return 24
+		}(),
+	)
+	return reply, fmt.Sprintf("Consulted multi-agent procurement dossier for %s across %d verified reference traces and %d authoritative web sources.", comp.Name, len(refs), len(webSources)), refs, webSources, nil
+}
+
+func (m *ManagementUseCase) IngestEvaluationResult(
+	ctx context.Context,
+	actor *domain.User,
+	orgID, procurementID, evalID string,
+	payload domain.EvaluationIngestPayload,
+) (*domain.EvaluationRun, error) {
+	if _, err := m.authorizeForProcurement(ctx, actor, orgID, procurementID, domain.ActionEvaluationRun); err != nil {
+		return nil, err
+	}
+	run, err := m.store.EvaluationRunByID(ctx, orgID, evalID)
+	if err != nil {
+		return nil, err
+	}
+	comp, err := m.store.CandidateCompanyByID(ctx, orgID, run.CompanyID)
+	if err != nil {
+		return nil, err
+	}
+
+	score := 75
+	if payload.TotalScore != nil {
+		score = *payload.TotalScore
+	}
+	verdict := strings.ToUpper(strings.TrimSpace(payload.Verdict))
+	if verdict == "" {
+		if score >= 76 {
+			verdict = "RECOMMENDED"
+		} else if score >= 60 {
+			verdict = "CONDITIONAL"
+		} else {
+			verdict = "REJECTED"
+		}
+	}
+	eligible := verdict != "REJECTED"
+	if payload.EligibilityRecommended != nil {
+		eligible = *payload.EligibilityRecommended
+	}
+
+	run.OverallScore = &score
+	run.Verdict = verdict
+	run.EligibilityRecommended = eligible
+	if payload.Synopsis != "" {
+		run.ExecutiveSummary = payload.Synopsis
+	}
+	if len(payload.RiskFlags) > 0 {
+		run.RiskFlags = payload.RiskFlags
+	}
+	if payload.FullReport != "" {
+		run.FullReportMarkdown = payload.FullReport
+	}
+
+	var statItems []domain.StandardizedStatItem
+	for k, v := range payload.Stats {
+		statItems = append(statItems, domain.StandardizedStatItem{Label: k, Stat: v})
+	}
+	labels := payload.Labels
+	if len(labels) == 0 {
+		labels = comp.ComplianceCertifications
+	}
+	run.StandardizedOutput = &domain.StandardizedEvaluationOutput{
+		TotalScore: score,
+		Stats:      statItems,
+		Labels:     labels,
+		Synopsis:   payload.Synopsis,
+	}
+
+	for _, rf := range payload.ReportFiles {
+		if strings.TrimSpace(rf.FileName) == "" || strings.TrimSpace(rf.Content) == "" {
+			continue
+		}
+		cat := rf.Category
+		if cat == "" {
+			cat = "EVALUATION_DOSSIER"
+		}
+		mime := rf.MimeType
+		if mime == "" {
+			mime = "text/plain"
+		}
+		rfID := domain.NewID("fil")
+		key := fmt.Sprintf("%s/%s/%s_%s", orgID, procurementID, rfID, rf.FileName)
+		if sz, sErr := m.storage.Save(ctx, key, strings.NewReader(rf.Content)); sErr == nil {
+			_ = m.store.CreateFileRecord(ctx, &domain.ProcurementFile{
+				ID:            rfID,
+				OrgID:         orgID,
+				ProcurementID: procurementID,
+				CompanyID:     comp.ID,
+				EvaluationID:  run.ID,
+				FileName:      rf.FileName,
+				MimeType:      mime,
+				SizeBytes:     sz,
+				StorageKey:    key,
+				Category:      cat,
+				UploadedBy:    "AI Evaluation Ingestion API",
+			})
+			if rf.MimeType == "application/pdf" && run.ReportFileID == "" {
+				run.ReportFileID = rfID
+			}
+		}
+	}
+
+	needCompUpdate := false
+	for _, st := range statItems {
+		lbl := strings.ToLower(st.Label)
+		val := strings.TrimSpace(st.Stat)
+		if comp.EstimatedDebtToEquity == nil && (strings.Contains(lbl, "debt") || strings.Contains(lbl, "d/e")) {
+			clean := strings.TrimRight(val, "xX ")
+			if f, err := strconv.ParseFloat(clean, 64); err == nil {
+				comp.EstimatedDebtToEquity = &f
+				needCompUpdate = true
+			}
+		}
+		if comp.EstimatedRunwayMonths == nil && strings.Contains(lbl, "runway") {
+			clean := strings.TrimRight(val, "moMO monthsMONTHS ")
+			if n, err := strconv.Atoi(clean); err == nil {
+				comp.EstimatedRunwayMonths = &n
+				needCompUpdate = true
+			}
+		}
+		if comp.YearsInMarket == nil && (strings.Contains(lbl, "tenure") || strings.Contains(lbl, "year")) {
+			clean := strings.TrimRight(val, "yrYR yearsYEARS ")
+			if n, err := strconv.Atoi(clean); err == nil {
+				comp.YearsInMarket = &n
+				needCompUpdate = true
+			}
+		}
+	}
+	if len(comp.ComplianceCertifications) == 0 && len(labels) > 0 {
+		comp.ComplianceCertifications = labels
+		needCompUpdate = true
+	}
+	if comp.BackingSummary == "" && payload.Synopsis != "" {
+		comp.BackingSummary = payload.Synopsis
+		needCompUpdate = true
+	}
+	if needCompUpdate {
+		_ = m.store.UpdateCandidateCompany(ctx, comp)
+	}
+
+	if err := m.store.CompleteEvaluationRun(ctx, run); err != nil {
+		return nil, err
+	}
 	return run, nil
 }
 

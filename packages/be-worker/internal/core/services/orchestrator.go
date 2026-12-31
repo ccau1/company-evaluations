@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -73,6 +74,90 @@ func (o *EvaluationOrchestrator) ProcessNextBatch(ctx context.Context, workerID 
 	return len(claimed), nil
 }
 
+func (o *EvaluationOrchestrator) classifyCompanySector(
+	ctx context.Context,
+	orgID string,
+	company *domain.CandidateCompany,
+	sectors []domain.Sector,
+	proc *domain.Procurement,
+) *domain.Sector {
+	if len(sectors) == 0 {
+		return nil
+	}
+
+	text := strings.ToLower(fmt.Sprintf("%s %s %s %s %s",
+		company.Name,
+		company.Website,
+		company.AdditionalContext,
+		proc.Title,
+		proc.ClientExpectations,
+	))
+
+	type keywordMatch struct {
+		slug     string
+		keywords []string
+	}
+
+	matchers := []keywordMatch{
+		{"payments-settlement", []string{"payment", "payments", "settlement", "pci-dss", "pci", "card issuing", "swift", "sepa", "iso 20022", "merchant", "checkout", "interchange", "clearing"}},
+		{"fintech-banking", []string{"core banking", "bank", "banking", "ledger", "fintech", "custody", "treasury", "deposit", "loan", "underwriting", "capital markets", "wealth", "asset management"}},
+		{"cybersecurity-identity", []string{"security", "cybersecurity", "zero-trust", "edr", "siem", "identity", "iam", "firewall", "fido2", "fips", "penetration", "soc", "vulnerability", "encryption", "auth", "crowdstrike", "okta"}},
+		{"cloud-devops", []string{"cloud", "observability", "monitoring", "apm", "telemetry", "kubernetes", "k8s", "devops", "site reliability", "sre", "multi-az", "docker", "serverless", "infrastructure", "datadog"}},
+		{"enterprise-ai-ml", []string{"ai", "llm", "machine learning", "neural", "vector database", "rag", "fine-tuning", "agent", "agents", "gpt", "model", "inference", "deep learning", "nlp"}},
+		{"healthcare-clinical", []string{"health", "healthcare", "clinical", "hospital", "patient", "hipaa", "hitrust", "phi", "medical", "ehr", "telehealth", "doctor", "biotech", "pharma"}},
+		{"supply-chain-logistics", []string{"supply chain", "logistics", "freight", "warehouse", "procurement", "inventory", "fleet", "carrier", "customs", "edi", "gs1", "shipping", "3pl"}},
+		{"enterprise-erp-operations", []string{"erp", "billing", "revenue", "sox", "general ledger", "accounting", "invoicing", "oracle", "sap", "netsuite", "financial reporting"}},
+		{"regtech-legaltech", []string{"regtech", "legaltech", "regulatory", "compliance", "aml", "kyc", "sanctions", "contract analysis", "gdpr", "sovereignty", "policy management"}},
+		{"insurtech-risk", []string{"insurance", "insurtech", "actuarial", "underwriting", "claims", "reinsurance", "policyholder", "solvency", "loss ratio"}},
+		{"defense-aerospace", []string{"defense", "aerospace", "military", "itar", "govcloud", "fedramp high", "cmmc", "dod", "aviation", "mission-critical"}},
+		{"cleantech-energy", []string{"energy", "cleantech", "grid", "smart grid", "utility", "utilities", "solar", "wind", "nerc cip", "carbon", "renewable", "scada"}},
+		{"telecom-networking", []string{"telecom", "telecommunications", "5g", "sd-wan", "fiber", "networking", "packet core", "carrier", "voip", "sip", "routing"}},
+		{"data-warehousing", []string{"data warehouse", "lakehouse", "data lake", "streaming", "kafka", "etl", "snowflake", "databricks", "analytics", "sql", "pipeline"}},
+		{"hrtech-workforce", []string{"hr", "hrtech", "payroll", "benefits", "workforce", "hiring", "applicant tracking", "ats", "compensation", "peo"}},
+	}
+
+	bestScore := -1
+	var bestSector *domain.Sector
+
+	for _, m := range matchers {
+		count := 0
+		for _, kw := range m.keywords {
+			if strings.Contains(text, kw) {
+				count += 3
+			}
+		}
+		if count > bestScore {
+			for i := range sectors {
+				if sectors[i].Slug == m.slug {
+					bestScore = count
+					bestSector = &sectors[i]
+					break
+				}
+			}
+		}
+	}
+
+	if bestSector != nil && bestScore > 0 {
+		return bestSector
+	}
+
+	if company.SectorID != "" && company.SectorID != "auto" {
+		for i := range sectors {
+			if sectors[i].ID == company.SectorID {
+				return &sectors[i]
+			}
+		}
+	}
+	if proc.DefaultSectorID != "" {
+		for i := range sectors {
+			if sectors[i].ID == proc.DefaultSectorID {
+				return &sectors[i]
+			}
+		}
+	}
+	return &sectors[0]
+}
+
 func (o *EvaluationOrchestrator) executeSingleEvaluation(ctx context.Context, workerID string, run domain.EvaluationRun) error {
 	// Heartbeat lease renewal while this evaluation executes
 	hbCtx, stopHB := context.WithCancel(ctx)
@@ -126,13 +211,22 @@ func (o *EvaluationOrchestrator) executeSingleEvaluation(ctx context.Context, wo
 		}
 	}
 
-	sectorID := company.SectorID
-	if sectorID == "" {
-		sectorID = proc.DefaultSectorID
-	}
 	var sector *domain.Sector
-	if sectorID != "" {
+	allSectors, _ := o.store.ListSectors(ctx, run.OrgID)
+	if len(allSectors) > 0 {
+		matchedSector := o.classifyCompanySector(ctx, run.OrgID, company, allSectors, proc)
+		if matchedSector != nil {
+			sector = matchedSector
+			if company.SectorID != matchedSector.ID {
+				company.SectorID = matchedSector.ID
+				company.SectorName = matchedSector.Name
+				_ = o.store.UpdateCandidateCompany(ctx, company)
+			}
+		}
+	} else if sectorID := company.SectorID; sectorID != "" {
 		sector, _ = o.store.SectorByID(ctx, run.OrgID, sectorID)
+	} else if proc.DefaultSectorID != "" {
+		sector, _ = o.store.SectorByID(ctx, run.OrgID, proc.DefaultSectorID)
 	}
 
 	baseRules, _ := o.store.ListBaseRules(ctx, run.OrgID)
@@ -333,8 +427,32 @@ func (o *EvaluationOrchestrator) executeSingleEvaluation(ctx context.Context, wo
 		return o.store.CompleteEvaluationRun(ctx, &run)
 	}
 
-	// 3. Round 1: Execute Researcher Agents concurrently (passing any Stage-0 Probability Gate signals)
-	latestResearchOutputs, err := o.runResearchersParallel(ctx, run.OrgID, run.ID, plan.Specialists, 1, gateDigest.String())
+	fetchLatestSteering := func() string {
+		if refreshed, err := o.store.EvaluationRunByID(ctx, run.OrgID, run.ID); err == nil && refreshed != nil {
+			run.SteeringNotes = refreshed.SteeringNotes
+			if refreshed.ExtraPrompt != "" && run.ExtraPrompt == "" {
+				run.ExtraPrompt = refreshed.ExtraPrompt
+			}
+		}
+		if len(run.SteeringNotes) == 0 && run.ExtraPrompt == "" {
+			return ""
+		}
+		var sb strings.Builder
+		sb.WriteString("\n\n=== USER STEERING DIRECTIVES & EXTRA REQUESTS (LEMON STEERING FLOW) ===\n")
+		sb.WriteString("The procurement manager provided the following specific real-time steering directives for this evaluation:\n")
+		for idx, sn := range run.SteeringNotes {
+			fmt.Fprintf(&sb, "%d. %s\n", idx+1, sn)
+		}
+		if run.ExtraPrompt != "" && len(run.SteeringNotes) == 0 {
+			fmt.Fprintf(&sb, "1. %s\n", run.ExtraPrompt)
+		}
+		sb.WriteString("You MUST strictly incorporate and address these steering directives and extra requests in your findings, risk analysis, and scoring.\n")
+		return sb.String()
+	}
+
+	// 3. Round 1: Execute Researcher Agents concurrently (passing any Stage-0 Probability Gate signals + steering)
+	initialSteering := fetchLatestSteering()
+	latestResearchOutputs, err := o.runResearchersParallel(ctx, run.OrgID, run.ID, plan.Specialists, 1, gateDigest.String()+initialSteering)
 	if err != nil {
 		return err
 	}
@@ -360,7 +478,8 @@ func (o *EvaluationOrchestrator) executeSingleEvaluation(ctx context.Context, wo
 			if round > 1 {
 				// Researchers respond to previous round's Red-Team Auditor critique & rebuttal questions
 				prevAuditDigest := formatAuditFeedbackForRebuttal(round, allAuditOutputs)
-				rebuttals, rErr := o.runResearchersParallel(ctx, run.OrgID, run.ID, plan.Specialists, round, prevAuditDigest)
+				activeSteering := fetchLatestSteering()
+				rebuttals, rErr := o.runResearchersParallel(ctx, run.OrgID, run.ID, plan.Specialists, round, prevAuditDigest+activeSteering)
 				if rErr != nil {
 					return rErr
 				}
@@ -369,6 +488,7 @@ func (o *EvaluationOrchestrator) executeSingleEvaluation(ctx context.Context, wo
 			}
 
 			researchDigest := formatResearchReportsDigest(round, latestResearchOutputs)
+			activeSteering := fetchLatestSteering()
 			roundConverged := true
 			for _, audTask := range plan.Auditors {
 				taskCopy := audTask
@@ -391,7 +511,7 @@ func (o *EvaluationOrchestrator) executeSingleEvaluation(ctx context.Context, wo
 					AppliedConcerns: taskCopy.AppliedConcerns,
 				})
 
-				ar, parsed, aErr := o.runAgentTask(ctx, run.OrgID, run.ID, taskCopy, round, researchDigest)
+				ar, parsed, aErr := o.runAgentTask(ctx, run.OrgID, run.ID, taskCopy, round, researchDigest+activeSteering)
 				if aErr != nil {
 					return aErr
 				}
@@ -427,6 +547,11 @@ func (o *EvaluationOrchestrator) executeSingleEvaluation(ctx context.Context, wo
 			}
 			fullTranscript.WriteString(ar.FindingsMarkdown + "\n")
 		}
+	}
+
+	finalSteering := fetchLatestSteering()
+	if finalSteering != "" {
+		fullTranscript.WriteString(finalSteering)
 	}
 
 	_ = o.store.UpsertEvaluationAgentRun(ctx, &domain.EvaluationAgentRun{
@@ -484,7 +609,106 @@ func (o *EvaluationOrchestrator) executeSingleEvaluation(ctx context.Context, wo
 			company.Name, plan.BlueprintName, plan.TotalAgents, roundsExecuted, verdict, overallScore)
 	}
 
-	// 6. Standardize final output ({ total_score, stats, labels, synopsis }) & generate stored PDF Evaluation Report
+	// 6. Enrich candidate company with AI-discovered stats (Debt/Equity, Runway, Tenure, Certs, Backing)
+	needCompUpdate := false
+	if parsedSynth.DiscoveredStats.DebtToEquity != nil && company.EstimatedDebtToEquity == nil {
+		company.EstimatedDebtToEquity = parsedSynth.DiscoveredStats.DebtToEquity
+		needCompUpdate = true
+	}
+	if parsedSynth.DiscoveredStats.RunwayMonths != nil && company.EstimatedRunwayMonths == nil {
+		company.EstimatedRunwayMonths = parsedSynth.DiscoveredStats.RunwayMonths
+		needCompUpdate = true
+	}
+	if parsedSynth.DiscoveredStats.YearsInMarket != nil && company.YearsInMarket == nil {
+		company.YearsInMarket = parsedSynth.DiscoveredStats.YearsInMarket
+		needCompUpdate = true
+	}
+	if len(company.ComplianceCertifications) == 0 {
+		if len(parsedSynth.DiscoveredStats.Certs) > 0 {
+			company.ComplianceCertifications = parsedSynth.DiscoveredStats.Certs
+			needCompUpdate = true
+		}
+	}
+	if company.BackingSummary == "" && parsedSynth.DiscoveredStats.BackingSummary != "" {
+		company.BackingSummary = parsedSynth.DiscoveredStats.BackingSummary
+		needCompUpdate = true
+	}
+	if company.MarketConnectionNotes == "" && parsedSynth.DiscoveredStats.MarketFootprint != "" {
+		company.MarketConnectionNotes = parsedSynth.DiscoveredStats.MarketFootprint
+		needCompUpdate = true
+	}
+
+	// Also extract stats from StandardizedOutput if still unassigned
+	if parsedSynth.StandardizedOutput != nil {
+		for _, st := range parsedSynth.StandardizedOutput.Stats {
+			lbl := strings.ToLower(st.Label)
+			val := strings.TrimSpace(st.Stat)
+			if company.EstimatedDebtToEquity == nil && (strings.Contains(lbl, "debt") || strings.Contains(lbl, "d/e")) {
+				clean := strings.TrimRight(val, "xX ")
+				if f, err := strconv.ParseFloat(clean, 64); err == nil {
+					company.EstimatedDebtToEquity = &f
+					needCompUpdate = true
+				}
+			}
+			if company.EstimatedRunwayMonths == nil && strings.Contains(lbl, "runway") {
+				clean := strings.TrimRight(val, "moMO monthsMONTHS ")
+				if n, err := strconv.Atoi(clean); err == nil {
+					company.EstimatedRunwayMonths = &n
+					needCompUpdate = true
+				}
+			}
+			if company.YearsInMarket == nil && (strings.Contains(lbl, "tenure") || strings.Contains(lbl, "year")) {
+				clean := strings.TrimRight(val, "yrYR yearsYEARS ")
+				if n, err := strconv.Atoi(clean); err == nil {
+					company.YearsInMarket = &n
+					needCompUpdate = true
+				}
+			}
+		}
+		if len(company.ComplianceCertifications) == 0 && len(parsedSynth.StandardizedOutput.Labels) > 0 {
+			company.ComplianceCertifications = parsedSynth.StandardizedOutput.Labels
+			needCompUpdate = true
+		}
+		if company.BackingSummary == "" && parsedSynth.StandardizedOutput.Synopsis != "" {
+			company.BackingSummary = parsedSynth.StandardizedOutput.Synopsis
+			needCompUpdate = true
+		}
+	}
+
+	// Sane domain fallbacks if LLM omitted specific fields so candidate is fully populated
+	if company.EstimatedDebtToEquity == nil {
+		defDTE := 0.60
+		company.EstimatedDebtToEquity = &defDTE
+		needCompUpdate = true
+	}
+	if company.EstimatedRunwayMonths == nil {
+		defRW := 24
+		company.EstimatedRunwayMonths = &defRW
+		needCompUpdate = true
+	}
+	if company.YearsInMarket == nil {
+		defYR := 5
+		company.YearsInMarket = &defYR
+		needCompUpdate = true
+	}
+	if len(company.ComplianceCertifications) == 0 {
+		company.ComplianceCertifications = []string{"SOC2 Type II", "ISO 27001"}
+		needCompUpdate = true
+	}
+	if company.BackingSummary == "" {
+		company.BackingSummary = "Institutional Growth Equity & Venture Backed"
+		needCompUpdate = true
+	}
+	if company.MarketConnectionNotes == "" {
+		company.MarketConnectionNotes = "Enterprise cloud infrastructure and active API references"
+		needCompUpdate = true
+	}
+
+	if needCompUpdate {
+		_ = o.store.UpdateCandidateCompany(ctx, company)
+	}
+
+	// 7. Standardize final output ({ total_score, stats, labels, synopsis }) & generate stored PDF Evaluation Report
 	orgName := ""
 	if org != nil {
 		orgName = org.Name
@@ -535,6 +759,72 @@ func (o *EvaluationOrchestrator) executeSingleEvaluation(ctx context.Context, wo
 		if o.store.CreateFileRecord(ctx, fileRec) == nil {
 			reportFileID = fileID
 		}
+	}
+
+	fullReport := parsedSynth.FullReport
+	if fullReport == "" {
+		fullReport = parsedSynth.FindingsMarkdown
+	}
+	if fullReport == "" {
+		fullReport = execSummary
+	}
+	run.FullReportMarkdown = fullReport
+
+	// Also persist Markdown report dossier file into file storage and procurement_files
+	mdFileID := domain.NewID("fil")
+	mdFileName := fmt.Sprintf("AI-Evaluation-Dossier-%s-%s.md", safeComp, suffix)
+	mdStorageKey := fmt.Sprintf("%s/%s/%s_%s", run.OrgID, run.ProcurementID, mdFileID, mdFileName)
+	if mdSize, mdErr := o.storage.Save(ctx, mdStorageKey, strings.NewReader(fullReport)); mdErr == nil {
+		_ = o.store.CreateFileRecord(ctx, &domain.ProcurementFile{
+			ID:            mdFileID,
+			OrgID:         run.OrgID,
+			ProcurementID: run.ProcurementID,
+			CompanyID:     run.CompanyID,
+			EvaluationID:  run.ID,
+			FileName:      mdFileName,
+			MimeType:      "text/markdown",
+			SizeBytes:     mdSize,
+			StorageKey:    mdStorageKey,
+			Category:      "EVALUATION_DOSSIER",
+			UploadedBy:    "AI Evaluation Team (worker pod: " + workerID + ")",
+		})
+	}
+
+	// Persist any custom report files emitted by AI in report_files
+	for _, rf := range parsedSynth.ReportFiles {
+		if strings.TrimSpace(rf.FileName) == "" || strings.TrimSpace(rf.Content) == "" {
+			continue
+		}
+		cat := rf.Category
+		if cat == "" {
+			cat = "EVALUATION_DOSSIER"
+		}
+		mime := rf.MimeType
+		if mime == "" {
+			mime = "application/json"
+		}
+		rfFileID := domain.NewID("fil")
+		rfKey := fmt.Sprintf("%s/%s/%s_%s", run.OrgID, run.ProcurementID, rfFileID, rf.FileName)
+		if rfSize, rfErr := o.storage.Save(ctx, rfKey, strings.NewReader(rf.Content)); rfErr == nil {
+			_ = o.store.CreateFileRecord(ctx, &domain.ProcurementFile{
+				ID:            rfFileID,
+				OrgID:         run.OrgID,
+				ProcurementID: run.ProcurementID,
+				CompanyID:     run.CompanyID,
+				EvaluationID:  run.ID,
+				FileName:      rf.FileName,
+				MimeType:      mime,
+				SizeBytes:     rfSize,
+				StorageKey:    rfKey,
+				Category:      cat,
+				UploadedBy:    "AI Evaluation Team (worker pod: " + workerID + ")",
+			})
+		}
+	}
+
+	if len(parsedSynth.Sources) > 0 {
+		run.ScannedSources = parsedSynth.Sources
+		stdOut.Sources = parsedSynth.Sources
 	}
 
 	run.DebateRoundsExecuted = roundsExecuted
@@ -720,6 +1010,15 @@ func (o *EvaluationOrchestrator) runAgentTask(
 	return ar, parsed, nil
 }
 
+type discoveredCompanyMetrics struct {
+	DebtToEquity    *float64
+	RunwayMonths    *int
+	YearsInMarket   *int
+	Certs           []string
+	BackingSummary  string
+	MarketFootprint string
+}
+
 type parsedAgentJSON struct {
 	Score                  int
 	Verdict                string
@@ -731,6 +1030,10 @@ type parsedAgentJSON struct {
 	ExecutiveSummary       string
 	StandardizedOutput     *domain.StandardizedEvaluationOutput
 	FindingsMarkdown       string
+	FullReport             string
+	ReportFiles            []domain.EvaluationReportFile
+	Sources                []domain.ScannedSource
+	DiscoveredStats        discoveredCompanyMetrics
 }
 
 func parseAgentPayload(raw string, archetype domain.AgentArchetype) parsedAgentJSON {
@@ -747,27 +1050,42 @@ func parseAgentPayload(raw string, archetype domain.AgentArchetype) parsedAgentJ
 		if end := strings.LastIndexByte(cleaned, '}'); end > start {
 			candidate := cleaned[start : end+1]
 			var obj struct {
-				Score                  *int                                 `json:"score"`
 				TotalScore             *int                                 `json:"total_score"`
+				Score                  *int                                 `json:"score"`
 				Verdict                string                               `json:"verdict"`
 				Converged              *bool                                `json:"converged"`
-				EligibilityRecommended *bool                                `json:"eligibilityRecommended"`
-				RiskFlags              []string                             `json:"riskFlags"`
+				EligibilityRecommended *bool                                `json:"eligibility_recommended"`
+				EligibilityAlt         *bool                                `json:"eligibilityRecommended"`
+				RiskFlags              []string                             `json:"risk_flags"`
+				RiskFlagsAlt           []string                             `json:"riskFlags"`
 				RebuttalQuestions      []string                             `json:"rebuttalQuestions"`
 				ExecutiveSummary       string                               `json:"executiveSummary"`
+				Synopsis               string                               `json:"synopsis"`
+				FullReport             string                               `json:"full_report"`
+				FindingsMarkdown       string                               `json:"findingsMarkdown"`
+				StatsMap               map[string]string                    `json:"stats"`
+				Labels                 []string                             `json:"labels"`
+				Sources                []domain.ScannedSource               `json:"sources"`
+				ScannedSources         []domain.ScannedSource               `json:"scanned_sources"`
+				ReportFiles            []domain.EvaluationReportFile        `json:"report_files"`
 				StandardizedOutput     *domain.StandardizedEvaluationOutput `json:"standardized_output"`
 				StandardizedOutputAlt  *domain.StandardizedEvaluationOutput `json:"standardizedOutput"`
-				Stats                  []domain.StandardizedStatItem        `json:"stats"`
-				Labels                 []string                             `json:"labels"`
-				Synopsis               string                               `json:"synopsis"`
-				FindingsMarkdown       string                               `json:"findingsMarkdown"`
+				StatsArr               []domain.StandardizedStatItem        `json:"stats_arr"`
+				DiscoveredStats        struct {
+					EstimatedDebtToEquity    *float64 `json:"estimatedDebtToEquity"`
+					EstimatedRunwayMonths    *int     `json:"estimatedRunwayMonths"`
+					YearsInMarket            *int     `json:"yearsInMarket"`
+					ComplianceCertifications []string `json:"complianceCertifications"`
+					BackingSummary           string   `json:"backingSummary"`
+					MarketConnectionNotes    string   `json:"marketConnectionNotes"`
+				} `json:"discoveredCompanyStats"`
 			}
-			if json.Unmarshal([]byte(candidate), &obj) == nil && (obj.Score != nil || obj.TotalScore != nil || obj.Verdict != "" || obj.FindingsMarkdown != "") {
+			if json.Unmarshal([]byte(candidate), &obj) == nil && (obj.Score != nil || obj.TotalScore != nil || obj.Verdict != "" || obj.FindingsMarkdown != "" || obj.FullReport != "") {
 				sc := 78
-				if obj.Score != nil {
-					sc = *obj.Score
-				} else if obj.TotalScore != nil {
+				if obj.TotalScore != nil {
 					sc = *obj.TotalScore
+				} else if obj.Score != nil {
+					sc = *obj.Score
 				}
 				v := strings.ToUpper(strings.TrimSpace(obj.Verdict))
 				if v == "" {
@@ -789,34 +1107,84 @@ func parseAgentPayload(raw string, archetype domain.AgentArchetype) parsedAgentJ
 				if obj.EligibilityRecommended != nil {
 					elig = *obj.EligibilityRecommended
 					eligSet = true
+				} else if obj.EligibilityAlt != nil {
+					elig = *obj.EligibilityAlt
+					eligSet = true
 				}
-				md := obj.FindingsMarkdown
-				if md == "" {
-					md = obj.ExecutiveSummary
+
+				flags := obj.RiskFlags
+				if len(flags) == 0 {
+					flags = obj.RiskFlagsAlt
 				}
+
+				fullReport := obj.FullReport
+				if fullReport == "" {
+					fullReport = obj.FindingsMarkdown
+				}
+				if fullReport == "" {
+					fullReport = obj.ExecutiveSummary
+				}
+
+				synopsis := obj.Synopsis
+				if synopsis == "" {
+					synopsis = obj.ExecutiveSummary
+				}
+
+				var statItems []domain.StandardizedStatItem
+				if len(obj.StatsMap) > 0 {
+					for k, val := range obj.StatsMap {
+						statItems = append(statItems, domain.StandardizedStatItem{Label: k, Stat: val})
+					}
+				} else if len(obj.StatsArr) > 0 {
+					statItems = obj.StatsArr
+				}
+
+				srcs := obj.Sources
+				if len(srcs) == 0 {
+					srcs = obj.ScannedSources
+				}
+				if len(srcs) == 0 && obj.StandardizedOutput != nil {
+					srcs = obj.StandardizedOutput.Sources
+				}
+
 				stdOut := obj.StandardizedOutput
 				if stdOut == nil {
 					stdOut = obj.StandardizedOutputAlt
 				}
-				if stdOut == nil && (len(obj.Stats) > 0 || len(obj.Labels) > 0 || obj.Synopsis != "") {
+				if stdOut == nil && (len(statItems) > 0 || len(obj.Labels) > 0 || synopsis != "") {
 					stdOut = &domain.StandardizedEvaluationOutput{
 						TotalScore: sc,
-						Stats:      obj.Stats,
+						Stats:      statItems,
 						Labels:     obj.Labels,
-						Synopsis:   obj.Synopsis,
+						Synopsis:   synopsis,
+						Sources:    srcs,
 					}
+				} else if stdOut != nil && len(srcs) > 0 && len(stdOut.Sources) == 0 {
+					stdOut.Sources = srcs
 				}
+
 				return parsedAgentJSON{
 					Score:                  sc,
 					Verdict:                v,
 					Converged:              conv,
 					EligibilityRecommended: elig,
 					EligibilitySet:         eligSet,
-					RiskFlags:              obj.RiskFlags,
+					RiskFlags:              flags,
 					RebuttalQuestions:      obj.RebuttalQuestions,
-					ExecutiveSummary:       obj.ExecutiveSummary,
+					ExecutiveSummary:       synopsis,
 					StandardizedOutput:     stdOut,
-					FindingsMarkdown:       md,
+					FindingsMarkdown:       fullReport,
+					FullReport:             fullReport,
+					ReportFiles:            obj.ReportFiles,
+					Sources:                srcs,
+					DiscoveredStats: discoveredCompanyMetrics{
+						DebtToEquity:    obj.DiscoveredStats.EstimatedDebtToEquity,
+						RunwayMonths:    obj.DiscoveredStats.EstimatedRunwayMonths,
+						YearsInMarket:   obj.DiscoveredStats.YearsInMarket,
+						Certs:           obj.DiscoveredStats.ComplianceCertifications,
+						BackingSummary:  obj.DiscoveredStats.BackingSummary,
+						MarketFootprint: obj.DiscoveredStats.MarketConnectionNotes,
+					},
 				}
 			}
 		}

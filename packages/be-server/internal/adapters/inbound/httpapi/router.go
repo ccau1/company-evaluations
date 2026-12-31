@@ -130,9 +130,14 @@ func NewRouter(
 	mux.HandleFunc("PUT /api/orgs/{orgId}/procurements/{procurementId}", s.handleUpdateProcurement)
 	mux.HandleFunc("DELETE /api/orgs/{orgId}/procurements/{procurementId}", s.handleDeleteProcurement)
 	mux.HandleFunc("POST /api/orgs/{orgId}/procurements/{procurementId}/companies", s.handleCreateCompany)
+	mux.HandleFunc("POST /api/orgs/{orgId}/procurements/{procurementId}/generate-companies", s.handleGenerateCompanies)
 	mux.HandleFunc("PUT /api/orgs/{orgId}/procurements/{procurementId}/companies/{companyId}", s.handleUpdateCompany)
 	mux.HandleFunc("PATCH /api/orgs/{orgId}/procurements/{procurementId}/companies/{companyId}/stage", s.handleUpdateCompanyStage)
 	mux.HandleFunc("POST /api/orgs/{orgId}/procurements/{procurementId}/companies/{companyId}/evaluate", s.handleQueueEvaluation)
+	mux.HandleFunc("POST /api/orgs/{orgId}/procurements/{procurementId}/companies/{companyId}/steer", s.handleSteerEvaluation)
+	mux.HandleFunc("POST /api/orgs/{orgId}/procurements/{procurementId}/companies/{companyId}/regenerate", s.handleRegenerateEvaluation)
+	mux.HandleFunc("POST /api/orgs/{orgId}/procurements/{procurementId}/companies/{companyId}/chat", s.handleReportAIChat)
+	mux.HandleFunc("POST /api/orgs/{orgId}/procurements/{procurementId}/evaluations/{evaluationId}/ingest", s.handleIngestEvaluation)
 
 	mux.HandleFunc("POST /api/orgs/{orgId}/procurements/{procurementId}/files", s.handleUploadFile)
 	mux.HandleFunc("GET /api/orgs/{orgId}/files/{fileId}/download", s.handleDownloadFile)
@@ -1362,6 +1367,42 @@ func (s *Server) handleCreateCompany(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"company": comp, "queuedEvaluation": run})
 }
 
+func (s *Server) handleGenerateCompanies(w http.ResponseWriter, r *http.Request) {
+	u, _, ok := s.requireUser(w, r)
+	if !ok {
+		return
+	}
+	var payload struct {
+		Count        int    `json:"count"`
+		Prompt       string `json:"prompt"`
+		AutoEvaluate bool   `json:"autoEvaluate"`
+	}
+	_ = readJSON(r, &payload)
+	if payload.Count <= 0 {
+		payload.Count = 3
+	}
+	if payload.Count > 8 {
+		payload.Count = 8
+	}
+	companies, err := s.mgmt.GenerateCandidateCompanies(
+		r.Context(),
+		u,
+		r.PathValue("orgId"),
+		r.PathValue("procurementId"),
+		payload.Count,
+		payload.Prompt,
+		payload.AutoEvaluate,
+	)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"companies": companies,
+		"count":     len(companies),
+	})
+}
+
 func (s *Server) handleUpdateCompany(w http.ResponseWriter, r *http.Request) {
 	u, _, ok := s.requireUser(w, r)
 	if !ok {
@@ -1427,6 +1468,118 @@ func (s *Server) handleQueueEvaluation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, run)
+}
+
+func (s *Server) handleSteerEvaluation(w http.ResponseWriter, r *http.Request) {
+	u, _, ok := s.requireUser(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Message string `json:"message"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, err)
+		return
+	}
+	run, err := s.mgmt.SteerCompanyEvaluation(
+		r.Context(),
+		u,
+		r.PathValue("orgId"),
+		r.PathValue("procurementId"),
+		r.PathValue("companyId"),
+		body.Message,
+	)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "evaluation": run})
+}
+
+func (s *Server) handleRegenerateEvaluation(w http.ResponseWriter, r *http.Request) {
+	u, _, ok := s.requireUser(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		ExtraPrompt    string `json:"extraPrompt"`
+		TeamTemplateID string `json:"teamTemplateId"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body)
+	}
+	run, err := s.mgmt.RegenerateCompanyEvaluation(
+		r.Context(),
+		u,
+		r.PathValue("orgId"),
+		r.PathValue("procurementId"),
+		r.PathValue("companyId"),
+		body.ExtraPrompt,
+		body.TeamTemplateID,
+	)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"success": true, "evaluation": run})
+}
+
+func (s *Server) handleReportAIChat(w http.ResponseWriter, r *http.Request) {
+	u, _, ok := s.requireUser(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Message string `json:"message"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeError(w, err)
+		return
+	}
+	reply, reasoning, refs, sources, err := s.mgmt.ChatWithReportAI(
+		r.Context(),
+		u,
+		r.PathValue("orgId"),
+		r.PathValue("procurementId"),
+		r.PathValue("companyId"),
+		body.Message,
+	)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"reply":       reply,
+		"reasoning":   reasoning,
+		"references":  refs,
+		"web_sources": sources,
+	})
+}
+
+func (s *Server) handleIngestEvaluation(w http.ResponseWriter, r *http.Request) {
+	u, _, ok := s.requireUser(w, r)
+	if !ok {
+		return
+	}
+	var payload domain.EvaluationIngestPayload
+	if err := readJSON(r, &payload); err != nil {
+		writeError(w, err)
+		return
+	}
+	run, err := s.mgmt.IngestEvaluationResult(
+		r.Context(),
+		u,
+		r.PathValue("orgId"),
+		r.PathValue("procurementId"),
+		r.PathValue("evaluationId"),
+		payload,
+	)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "evaluation": run})
 }
 
 func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {

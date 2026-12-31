@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"evals.local/shared/core/domain"
@@ -35,27 +36,31 @@ func (s *SQLStore) CreateEvaluationRun(ctx context.Context, run *domain.Evaluati
 	if run.StandardizedOutput != nil {
 		stdJSON = toJSON(run.StandardizedOutput)
 	}
+	steeringJSON := "[]"
+	if len(run.SteeringNotes) > 0 {
+		steeringJSON = toJSON(run.SteeringNotes)
+	}
 	_, err := s.exec(ctx, `
 		INSERT INTO evaluation_runs (
 			id, org_id, procurement_id, company_id, requested_team_template_id, status, worker_id, lease_expires_at,
 			attempt_count, debate_rounds_executed, team_plan_json, overall_score, verdict, eligibility_recommended,
-			executive_summary, standardized_output_json, risk_flags_json, report_file_id, error_message, created_by,
-			started_at, completed_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, '', '', 0, 0, ?, NULL, '', 0, '', ?, '[]', '', '', ?, '', '', ?, ?)`,
+			executive_summary, standardized_output_json, risk_flags_json, full_report_markdown, report_file_id, error_message, created_by,
+			started_at, completed_at, created_at, updated_at, steering_notes_json, extra_prompt
+		) VALUES (?, ?, ?, ?, ?, ?, '', '', 0, 0, ?, NULL, '', 0, '', ?, '[]', ?, '', '', ?, '', '', ?, ?, ?, ?)`,
 		run.ID, run.OrgID, run.ProcurementID, run.CompanyID, run.RequestedTeamTemplateID, string(run.Status), planJSON,
-		stdJSON, run.CreatedBy, fmtTime(run.CreatedAt), fmtTime(run.UpdatedAt))
+		stdJSON, run.FullReportMarkdown, run.CreatedBy, fmtTime(run.CreatedAt), fmtTime(run.UpdatedAt), steeringJSON, run.ExtraPrompt)
 	return err
 }
 
 func scanEvaluationRow(scanner interface{ Scan(...any) error }) (*domain.EvaluationRun, error) {
 	var r domain.EvaluationRun
-	var status, leaseExp, planJSON, stdJSON, flagsJSON, started, completed, created, updated string
+	var status, leaseExp, planJSON, stdJSON, flagsJSON, fullReport, started, completed, created, updated, steeringJSON, extraPrompt string
 	var score sql.NullInt64
 	var elig int
 	err := scanner.Scan(
 		&r.ID, &r.OrgID, &r.ProcurementID, &r.CompanyID, &r.CompanyName, &r.RequestedTeamTemplateID, &status, &r.WorkerID, &leaseExp,
 		&r.AttemptCount, &r.DebateRoundsExecuted, &planJSON, &score, &r.Verdict, &elig, &r.ExecutiveSummary, &stdJSON, &flagsJSON,
-		&r.ReportFileID, &r.ErrorMessage, &r.CreatedBy, &started, &completed, &created, &updated,
+		&fullReport, &r.ReportFileID, &r.ErrorMessage, &r.CreatedBy, &started, &completed, &created, &updated, &steeringJSON, &extraPrompt,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -84,6 +89,12 @@ func scanEvaluationRow(scanner interface{ Scan(...any) error }) (*domain.Evaluat
 	r.EligibilityRecommended = intToBool(elig)
 	r.RiskFlags = []string{}
 	fromJSON(flagsJSON, &r.RiskFlags)
+	r.FullReportMarkdown = fullReport
+	r.SteeringNotes = []string{}
+	if steeringJSON != "" && steeringJSON != "[]" {
+		fromJSON(steeringJSON, &r.SteeringNotes)
+	}
+	r.ExtraPrompt = extraPrompt
 	r.StartedAt = parseOptTime(started)
 	r.CompletedAt = parseOptTime(completed)
 	r.CreatedAt = parseTime(created)
@@ -94,10 +105,30 @@ func scanEvaluationRow(scanner interface{ Scan(...any) error }) (*domain.Evaluat
 const evalSelectBase = `
 	SELECT e.id, e.org_id, e.procurement_id, e.company_id, COALESCE(cc.name, ''), e.requested_team_template_id, e.status, e.worker_id, e.lease_expires_at,
 	       e.attempt_count, e.debate_rounds_executed, e.team_plan_json, e.overall_score, e.verdict, e.eligibility_recommended,
-	       e.executive_summary, e.standardized_output_json, e.risk_flags_json, e.report_file_id, e.error_message, e.created_by,
-	       e.started_at, e.completed_at, e.created_at, e.updated_at
+	       e.executive_summary, e.standardized_output_json, e.risk_flags_json, COALESCE(e.full_report_markdown, ''), e.report_file_id, e.error_message, e.created_by,
+	       e.started_at, e.completed_at, e.created_at, e.updated_at,
+	       COALESCE(e.steering_notes_json, '[]'), COALESCE(e.extra_prompt, '')
 	FROM evaluation_runs e
 	LEFT JOIN candidate_companies cc ON cc.id = e.company_id`
+
+func (s *SQLStore) AppendEvaluationSteeringNote(ctx context.Context, orgID, evalID, note string) error {
+	note = strings.TrimSpace(note)
+	if note == "" {
+		return nil
+	}
+	var existingJSON string
+	err := s.queryRow(ctx, `SELECT COALESCE(steering_notes_json, '[]') FROM evaluation_runs WHERE id = ? AND org_id = ?`, evalID, orgID).Scan(&existingJSON)
+	if err != nil {
+		return err
+	}
+	var notes []string
+	_ = json.Unmarshal([]byte(existingJSON), &notes)
+	notes = append(notes, note)
+	newJSON := toJSON(notes)
+	nowStr := fmtTime(time.Now().UTC())
+	_, err = s.exec(ctx, `UPDATE evaluation_runs SET steering_notes_json = ?, updated_at = ? WHERE id = ? AND org_id = ?`, newJSON, nowStr, evalID, orgID)
+	return err
+}
 
 func (s *SQLStore) EvaluationRunByID(ctx context.Context, orgID, evalID string) (*domain.EvaluationRun, error) {
 	q := evalSelectBase + ` WHERE e.id = ?`
@@ -381,20 +412,21 @@ func (s *SQLStore) CompleteEvaluationRun(ctx context.Context, run *domain.Evalua
 			executive_summary = ?,
 			standardized_output_json = ?,
 			risk_flags_json = ?,
+			full_report_markdown = ?,
 			report_file_id = ?,
 			error_message = '',
 			completed_at = ?,
 			updated_at = ?
 		WHERE id = ?`,
 		run.DebateRoundsExecuted, score, run.Verdict, boolToInt(run.EligibilityRecommended), run.ExecutiveSummary,
-		stdJSON, toJSON(run.RiskFlags), run.ReportFileID, fmtTime(now), fmtTime(now), run.ID)
+		stdJSON, toJSON(run.RiskFlags), run.FullReportMarkdown, run.ReportFileID, fmtTime(now), fmtTime(now), run.ID)
 	if err != nil {
 		return err
 	}
 
-	nextStage := domain.StageEvaluating
-	if run.EligibilityRecommended {
-		nextStage = domain.StageEligible
+	nextStage := domain.StageEligible
+	if !run.EligibilityRecommended || run.Verdict == "REJECTED" || run.Verdict == "FAIL" {
+		nextStage = domain.StageRejected
 	}
 	_, _ = s.exec(ctx, `
 		UPDATE candidate_companies SET
@@ -418,7 +450,10 @@ func (s *SQLStore) FailEvaluationRun(ctx context.Context, evalID, errMsg string)
 		WHERE id = ?`, errMsg, nowStr, nowStr, evalID)
 	if err == nil {
 		_, _ = s.exec(ctx, `
-			UPDATE candidate_companies SET latest_evaluation_status = 'FAILED', updated_at = ?
+			UPDATE candidate_companies SET
+				latest_evaluation_status = 'FAILED',
+				stage = CASE WHEN stage = 'EVALUATING' THEN 'IDENTIFIED' ELSE stage END,
+				updated_at = ?
 			WHERE id = (SELECT company_id FROM evaluation_runs WHERE id = ?)`, nowStr, evalID)
 	}
 	return err

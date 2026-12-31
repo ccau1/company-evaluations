@@ -156,6 +156,7 @@ type EvaluationWorkerQueuePort interface {
 	UpsertEvaluationAgentRun(ctx context.Context, ar *domain.EvaluationAgentRun) error
 	CompleteEvaluationRun(ctx context.Context, run *domain.EvaluationRun) error
 	FailEvaluationRun(ctx context.Context, evalID, errMsg string) error
+	AppendEvaluationSteeringNote(ctx context.Context, orgID, evalID, note string) error
 }
 
 type DatastorePort interface {

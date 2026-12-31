@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"log"
+	"os"
 	"time"
 
 	"evals.local/shared/core/domain"
@@ -170,6 +171,7 @@ func SeedDemoData(ctx context.Context, store ports.DatastorePort, hasher ports.P
 	}
 	_ = store.UpsertSector(ctx, finSector)
 	_ = store.UpsertSector(ctx, healthSector)
+	ensureVastSectors(ctx, store, org.ID)
 
 	bp := domain.DefaultTeamBlueprint(org.ID)
 	_ = store.SaveTeamBlueprint(ctx, &bp)
@@ -671,6 +673,498 @@ func ensureComposableTemplatesForApex(ctx context.Context, store ports.Datastore
 					})
 				}
 			}
+		}
+	}
+
+	ensureDefaultModelsForApex(ctx, store, orgID)
+	ensureVastSectors(ctx, store, orgID)
+}
+
+func ensureDefaultModelsForApex(ctx context.Context, store ports.DatastorePort, orgID string) {
+	existing, _ := store.ListModels(ctx, orgID)
+	hasModel := func(provider, modelID string) bool {
+		for _, m := range existing {
+			if m.Provider == provider && m.ModelID == modelID {
+				return true
+			}
+		}
+		return false
+	}
+
+	grokKey := os.Getenv("XAI_API_KEY")
+	if grokKey == "" {
+		grokKey = os.Getenv("GROK_API_KEY")
+	}
+
+	candidates := []*domain.ModelConfig{
+		{
+			ID:              "mdl_gemini_flash_" + orgID,
+			OrgID:           orgID,
+			Name:            "gemini-2.5-flash",
+			Provider:        "gemini",
+			ModelID:         "gemini-2.5-flash",
+			BaseURL:         "https://generativelanguage.googleapis.com/v1beta/openai",
+			APIKey:          os.Getenv("GEMINI_API_KEY"),
+			ReasoningEffort: "medium",
+			CostTier:        "fast_economy",
+			Enabled:         true,
+			SortOrder:       10,
+		},
+		{
+			ID:              "mdl_grok_2_" + orgID,
+			OrgID:           orgID,
+			Name:            "grok-2-latest",
+			Provider:        "grok",
+			ModelID:         "grok-2-latest",
+			BaseURL:         "https://api.x.ai/v1",
+			APIKey:          grokKey,
+			ReasoningEffort: "medium",
+			CostTier:        "balanced",
+			Enabled:         true,
+			SortOrder:       20,
+		},
+		{
+			ID:              "mdl_gemini_cli_" + orgID,
+			OrgID:           orgID,
+			Name:            "gemini-cli",
+			Provider:        "gemini-cli",
+			ModelID:         "gemini-2.5-flash",
+			ReasoningEffort: "medium",
+			CostTier:        "fast_economy",
+			Enabled:         true,
+			SortOrder:       30,
+		},
+		{
+			ID:              "mdl_grok_cli_" + orgID,
+			OrgID:           orgID,
+			Name:            "grok-cli",
+			Provider:        "grok-cli",
+			ModelID:         "grok-2-latest",
+			ReasoningEffort: "medium",
+			CostTier:        "balanced",
+			Enabled:         true,
+			SortOrder:       40,
+		},
+		{
+			ID:              "mdl_copilot_cli_" + orgID,
+			OrgID:           orgID,
+			Name:            "copilot-cli",
+			Provider:        "copilot-cli",
+			ModelID:         "auto",
+			ReasoningEffort: "medium",
+			CostTier:        "balanced",
+			Enabled:         true,
+			SortOrder:       50,
+		},
+	}
+
+	for _, m := range candidates {
+		if !hasModel(m.Provider, m.ModelID) {
+			_ = store.UpsertModel(ctx, m)
+		}
+	}
+
+	_ = store.UpsertSlotModelDefault(ctx, domain.SlotModelDefault{
+		OrgID:   orgID,
+		SlotKey: "default",
+		ModelID: "mdl_gemini_cli_" + orgID,
+	})
+}
+
+func ensureVastSectors(ctx context.Context, store ports.DatastorePort, orgID string) {
+	existing, _ := store.ListSectors(ctx, orgID)
+	hasSlug := func(slug string) bool {
+		for _, s := range existing {
+			if s.Slug == slug {
+				return true
+			}
+		}
+		return false
+	}
+
+	taxonomy := []*domain.Sector{
+		{
+			ID:          "sec_fintech_banking_" + orgID,
+			OrgID:       orgID,
+			Name:        "FinTech & Core Banking Systems",
+			Slug:        "fintech-banking",
+			Description: "Transactional ledgers, core banking platforms, and financial infrastructure.",
+			Parameters: domain.SectorParameters{
+				RequiredComplianceLevel: "SOC2 Type II + ISO 27001 + PCI-DSS",
+				AllowedCertifications:   []string{"SOC2 Type II", "ISO 27001", "PCI-DSS Level 1", "BAFIN Attestation"},
+				MaxDebtToEquity:         1.20,
+				MinRunwayMonths:         18,
+				MinMarketPresenceYears:  4,
+				RequiredBackingTier:     "Tier-1 Financial VC or Profitable",
+			},
+			Rules: []domain.SectorRule{
+				{
+					ID:            "srl_fb_1",
+					Dimension:     domain.DimensionComplianceSecurity,
+					Title:         "Mandatory Annual SOC2 Type II & Penetration Audit",
+					Instruction:   "Vendor must present an unqualified SOC2 Type II report completed within the last 12 months.",
+					Weight:        10,
+					IsDealbreaker: true,
+				},
+				{
+					ID:          "srl_fb_2",
+					Dimension:   domain.DimensionFinancialHealth,
+					Title:       "Conservative Leverage Cap",
+					Instruction: "Penalize vendors with Debt/Equity > 1.2x unless offset by >24 months of verified cash runway.",
+					Weight:      8,
+				},
+			},
+		},
+		{
+			ID:          "sec_payments_settlement_" + orgID,
+			OrgID:       orgID,
+			Name:        "Payments & Real-Time Settlement Rails",
+			Slug:        "payments-settlement",
+			Description: "Payment gateways, card issuing, ISO 20022 messaging, and real-time settlement networks.",
+			Parameters: domain.SectorParameters{
+				RequiredComplianceLevel: "PCI-DSS Level 1 + SOC2 Type II",
+				AllowedCertifications:   []string{"PCI-DSS Level 1", "SOC2 Type II", "ISO 27001", "SWIFT CSP"},
+				MaxDebtToEquity:         1.00,
+				MinRunwayMonths:         24,
+				MinMarketPresenceYears:  4,
+				RequiredBackingTier:     "Regulated Financial Entity or Tier-1 Backing",
+			},
+			Rules: []domain.SectorRule{
+				{
+					ID:            "srl_ps_1",
+					Dimension:     domain.DimensionComplianceSecurity,
+					Title:         "Mandatory PCI-DSS Level 1 Attestation",
+					Instruction:   "Payment processor must demonstrate active PCI-DSS Level 1 compliance with zero critical findings.",
+					Weight:        10,
+					IsDealbreaker: true,
+				},
+			},
+		},
+		{
+			ID:          "sec_cybersecurity_identity_" + orgID,
+			OrgID:       orgID,
+			Name:        "Cybersecurity, Zero-Trust & Identity Governance",
+			Slug:        "cybersecurity-identity",
+			Description: "Zero-trust network access, EDR, SIEM, identity & access management (IAM), and cryptographic keys.",
+			Parameters: domain.SectorParameters{
+				RequiredComplianceLevel: "SOC2 Type II + ISO 27001 + FedRAMP",
+				AllowedCertifications:   []string{"SOC2 Type II", "ISO 27001", "FedRAMP Moderate", "FIPS 140-3"},
+				MaxDebtToEquity:         1.50,
+				MinRunwayMonths:         18,
+				MinMarketPresenceYears:  3,
+				RequiredBackingTier:     "Top-tier Security Syndicate or Public",
+			},
+			Rules: []domain.SectorRule{
+				{
+					ID:            "srl_cs_1",
+					Dimension:     domain.DimensionComplianceSecurity,
+					Title:         "Zero-Trust Architecture & Hardware Key Attestation",
+					Instruction:   "All privileged admin access must enforce FIDO2/WebAuthn hardware tokens and audit logging.",
+					Weight:        9,
+					IsDealbreaker: true,
+				},
+			},
+		},
+		{
+			ID:          "sec_cloud_devops_" + orgID,
+			OrgID:       orgID,
+			Name:        "Cloud Infrastructure, Observability & Site Reliability",
+			Slug:        "cloud-devops",
+			Description: "Multi-cloud hosting, APM monitoring, Kubernetes orchestration, and logging telemetry.",
+			Parameters: domain.SectorParameters{
+				RequiredComplianceLevel: "SOC2 Type II + ISO 27001",
+				AllowedCertifications:   []string{"SOC2 Type II", "ISO 27001", "CSA STAR"},
+				MaxDebtToEquity:         1.40,
+				MinRunwayMonths:         18,
+				MinMarketPresenceYears:  3,
+				RequiredBackingTier:     "Institutional Infrastructure Fund",
+			},
+			Rules: []domain.SectorRule{
+				{
+					ID:          "srl_cd_1",
+					Dimension:   domain.DimensionComplianceSecurity,
+					Title:       "Multi-Availability Zone Active-Active Redundancy",
+					Instruction: "Vendor must guarantee multi-AZ redundancy with 99.99% contractual uptime SLA.",
+					Weight:      9,
+				},
+			},
+		},
+		{
+			ID:          "sec_enterprise_ai_ml_" + orgID,
+			OrgID:       orgID,
+			Name:        "Enterprise AI, LLM Infrastructure & Data Intelligence",
+			Slug:        "enterprise-ai-ml",
+			Description: "Foundation model gateways, vector databases, ML fine-tuning, and automated cognitive agents.",
+			Parameters: domain.SectorParameters{
+				RequiredComplianceLevel: "SOC2 Type II + ISO 42001 (AI Management)",
+				AllowedCertifications:   []string{"SOC2 Type II", "ISO 42001", "EU AI Act Attestation"},
+				MaxDebtToEquity:         1.60,
+				MinRunwayMonths:         20,
+				MinMarketPresenceYears:  2,
+				RequiredBackingTier:     "Tier-1 AI Venture Syndicate",
+			},
+			Rules: []domain.SectorRule{
+				{
+					ID:            "srl_ai_1",
+					Dimension:     domain.DimensionComplianceSecurity,
+					Title:         "Customer Data Isolation & Zero Model Training Clause",
+					Instruction:   "Vendor must contractually certify that enterprise prompt data is never retained or used for model training.",
+					Weight:        10,
+					IsDealbreaker: true,
+				},
+			},
+		},
+		{
+			ID:          "sec_healthcare_clinical_" + orgID,
+			OrgID:       orgID,
+			Name:        "Healthcare Technology, Clinical Cloud & HealthTech",
+			Slug:        "healthcare-clinical",
+			Description: "Electronic health records, clinical telemetry, hospital workflow platforms, and PHI repositories.",
+			Parameters: domain.SectorParameters{
+				RequiredComplianceLevel: "HIPAA BAA + HITRUST r2 + SOC2 Type II",
+				AllowedCertifications:   []string{"HIPAA", "HITRUST", "SOC2 Type II", "ISO 27701"},
+				MaxDebtToEquity:         1.30,
+				MinRunwayMonths:         18,
+				MinMarketPresenceYears:  3,
+				RequiredBackingTier:     "HealthTech Specialist VC or Public",
+			},
+			Rules: []domain.SectorRule{
+				{
+					ID:            "srl_hc_1",
+					Dimension:     domain.DimensionComplianceSecurity,
+					Title:         "Mandatory HIPAA Business Associate Agreement",
+					Instruction:   "Vendor must execute a standard HIPAA BAA with encrypted at-rest and in-transit PHI controls.",
+					Weight:        10,
+					IsDealbreaker: true,
+				},
+			},
+		},
+		{
+			ID:          "sec_supply_chain_logistics_" + orgID,
+			OrgID:       orgID,
+			Name:        "Supply Chain, Procurement & Global Logistics SaaS",
+			Slug:        "supply-chain-logistics",
+			Description: "Freight management, automated warehousing, vendor catalogs, and multi-tier supplier visibility.",
+			Parameters: domain.SectorParameters{
+				RequiredComplianceLevel: "ISO 27001 + SOC2 Type II",
+				AllowedCertifications:   []string{"ISO 27001", "SOC2 Type II", "TISAX", "GS1 EDI"},
+				MaxDebtToEquity:         1.50,
+				MinRunwayMonths:         18,
+				MinMarketPresenceYears:  3,
+				RequiredBackingTier:     "Supply Chain Growth Fund",
+			},
+			Rules: []domain.SectorRule{
+				{
+					ID:          "srl_sc_1",
+					Dimension:   domain.DimensionComplianceSecurity,
+					Title:       "Tier-1 Supplier EDI & Customs Interoperability",
+					Instruction: "Vendor platform must support standard EDI / GS1 protocol integration with global customs brokers.",
+					Weight:      8,
+				},
+			},
+		},
+		{
+			ID:          "sec_enterprise_erp_operations_" + orgID,
+			OrgID:       orgID,
+			Name:        "Enterprise ERP, Billing & Core Business Operations",
+			Slug:        "enterprise-erp-operations",
+			Description: "General ledger, revenue recognition, contract lifecycle management, and corporate ERP systems.",
+			Parameters: domain.SectorParameters{
+				RequiredComplianceLevel: "SOC1 Type II + SOC2 Type II + SOX 404",
+				AllowedCertifications:   []string{"SOC1 Type II", "SOC2 Type II", "ISO 27001"},
+				MaxDebtToEquity:         1.20,
+				MinRunwayMonths:         24,
+				MinMarketPresenceYears:  5,
+				RequiredBackingTier:     "Enterprise Software Public or PE Backed",
+			},
+			Rules: []domain.SectorRule{
+				{
+					ID:            "srl_erp_1",
+					Dimension:     domain.DimensionComplianceSecurity,
+					Title:         "SOC1 Type II (SSAE 18 / ISAE 3402) Financial Control Attestation",
+					Instruction:   "Vendor must provide SOC1 Type II report certifying internal financial reporting controls.",
+					Weight:        10,
+					IsDealbreaker: true,
+				},
+			},
+		},
+		{
+			ID:          "sec_regtech_legaltech_" + orgID,
+			OrgID:       orgID,
+			Name:        "RegTech, LegalTech & Regulatory Compliance",
+			Slug:        "regtech-legaltech",
+			Description: "Sanctions screening, AML KYC verification, policy management, and contract analytics.",
+			Parameters: domain.SectorParameters{
+				RequiredComplianceLevel: "SOC2 Type II + ISO 27001 + GDPR",
+				AllowedCertifications:   []string{"SOC2 Type II", "ISO 27001", "ISO 27701", "GDPR Attestation"},
+				MaxDebtToEquity:         1.40,
+				MinRunwayMonths:         18,
+				MinMarketPresenceYears:  3,
+				RequiredBackingTier:     "RegTech Syndicate or Profitable",
+			},
+			Rules: []domain.SectorRule{
+				{
+					ID:            "srl_rt_1",
+					Dimension:     domain.DimensionComplianceSecurity,
+					Title:         "GDPR Data Sovereignty & EU/UK Data Isolation",
+					Instruction:   "Vendor must support EU-only data residency and immutable audit trails for AML/KYC screening.",
+					Weight:        10,
+					IsDealbreaker: true,
+				},
+			},
+		},
+		{
+			ID:          "sec_insurtech_risk_" + orgID,
+			OrgID:       orgID,
+			Name:        "InsurTech, Actuarial & Risk Underwriting",
+			Slug:        "insurtech-risk",
+			Description: "Claims automation, reinsurance calculation engines, actuarial modeling, and policy management.",
+			Parameters: domain.SectorParameters{
+				RequiredComplianceLevel: "SOC2 Type II + ISO 27001",
+				AllowedCertifications:   []string{"SOC2 Type II", "ISO 27001", "Solvency II Attestation"},
+				MaxDebtToEquity:         1.20,
+				MinRunwayMonths:         24,
+				MinMarketPresenceYears:  4,
+				RequiredBackingTier:     "InsurTech Strategic Reinsurer or Tier-1 VC",
+			},
+			Rules: []domain.SectorRule{
+				{
+					ID:          "srl_ins_1",
+					Dimension:   domain.DimensionComplianceSecurity,
+					Title:       "Actuarial Model Governance & Explainability Audit",
+					Instruction: "Risk pricing models must have documented validation reports and explainable risk factor weighting.",
+					Weight:      9,
+				},
+			},
+		},
+		{
+			ID:          "sec_defense_aerospace_" + orgID,
+			OrgID:       orgID,
+			Name:        "Defense, Aerospace & Public Sector GovCloud",
+			Slug:        "defense-aerospace",
+			Description: "Aviation telemetry, mission-critical defense systems, CMMC supply chain security, and GovCloud.",
+			Parameters: domain.SectorParameters{
+				RequiredComplianceLevel: "FedRAMP High + ITAR + CMMC Level 2+",
+				AllowedCertifications:   []string{"FedRAMP High", "ITAR Certified", "CMMC Level 2+", "SOC2 Type II"},
+				MaxDebtToEquity:         1.00,
+				MinRunwayMonths:         24,
+				MinMarketPresenceYears:  5,
+				RequiredBackingTier:     "Defense Prime Partner or Cleared Sovereign Backing",
+			},
+			Rules: []domain.SectorRule{
+				{
+					ID:            "srl_def_1",
+					Dimension:     domain.DimensionComplianceSecurity,
+					Title:         "Mandatory ITAR & FedRAMP High Isolation",
+					Instruction:   "All infrastructure and operational personnel must meet US Citizen ITAR compliance and FedRAMP High isolation.",
+					Weight:        10,
+					IsDealbreaker: true,
+				},
+			},
+		},
+		{
+			ID:          "sec_cleantech_energy_" + orgID,
+			OrgID:       orgID,
+			Name:        "CleanTech, Utilities & Energy Grid Systems",
+			Slug:        "cleantech-energy",
+			Description: "Smart grid management, distributed energy resources, carbon accounting, and utility SCADA.",
+			Parameters: domain.SectorParameters{
+				RequiredComplianceLevel: "NERC CIP + ISO 27001 + SOC2 Type II",
+				AllowedCertifications:   []string{"NERC CIP", "ISO 27001", "SOC2 Type II", "GHG Protocol"},
+				MaxDebtToEquity:         1.50,
+				MinRunwayMonths:         24,
+				MinMarketPresenceYears:  4,
+				RequiredBackingTier:     "Energy Transition Capital or Utility Consortium",
+			},
+			Rules: []domain.SectorRule{
+				{
+					ID:            "srl_eng_1",
+					Dimension:     domain.DimensionComplianceSecurity,
+					Title:         "NERC CIP Critical Infrastructure Protection",
+					Instruction:   "Vendor interfacing with energy grid operations must attest full compliance with NERC CIP standards.",
+					Weight:        10,
+					IsDealbreaker: true,
+				},
+			},
+		},
+		{
+			ID:          "sec_telecom_networking_" + orgID,
+			OrgID:       orgID,
+			Name:        "Telecommunications, 5G & Networking Hardware/SaaS",
+			Slug:        "telecom-networking",
+			Description: "Carrier network virtualization, optical transport, 5G packet core, and enterprise SD-WAN.",
+			Parameters: domain.SectorParameters{
+				RequiredComplianceLevel: "NEBS Level 3 + ISO 27001 + SOC2 Type II",
+				AllowedCertifications:   []string{"NEBS Level 3", "ISO 27001", "SOC2 Type II", "TL 9000"},
+				MaxDebtToEquity:         1.30,
+				MinRunwayMonths:         20,
+				MinMarketPresenceYears:  4,
+				RequiredBackingTier:     "Telecom Strategic Investor or Public",
+			},
+			Rules: []domain.SectorRule{
+				{
+					ID:          "srl_tel_1",
+					Dimension:   domain.DimensionComplianceSecurity,
+					Title:       "Sub-Millisecond Low Latency SLA Guarantee",
+					Instruction: "Carrier routing layers must prove sub-millisecond core switching latency under simulated 100Gbps peak load.",
+					Weight:      8,
+				},
+			},
+		},
+		{
+			ID:          "sec_data_warehousing_" + orgID,
+			OrgID:       orgID,
+			Name:        "Data Engineering, Streaming & Analytics Warehousing",
+			Slug:        "data-warehousing",
+			Description: "Distributed data lakes, event streaming, real-time analytics engines, and metadata catalogs.",
+			Parameters: domain.SectorParameters{
+				RequiredComplianceLevel: "SOC2 Type II + ISO 27001",
+				AllowedCertifications:   []string{"SOC2 Type II", "ISO 27001", "HIPAA Ready"},
+				MaxDebtToEquity:         1.50,
+				MinRunwayMonths:         18,
+				MinMarketPresenceYears:  3,
+				RequiredBackingTier:     "Tier-1 Data & Infrastructure VC",
+			},
+			Rules: []domain.SectorRule{
+				{
+					ID:          "srl_dw_1",
+					Dimension:   domain.DimensionComplianceSecurity,
+					Title:       "Columnar Data Encryption & Key Management (BYOK)",
+					Instruction: "Vendor must support customer-managed encryption keys (BYOK) for all persistent analytical partitions.",
+					Weight:      9,
+				},
+			},
+		},
+		{
+			ID:          "sec_hrtech_workforce_" + orgID,
+			OrgID:       orgID,
+			Name:        "HR Tech, Payroll & Workforce Management",
+			Slug:        "hrtech-workforce",
+			Description: "Global payroll calculation, employee benefits, applicant tracking, and workforce identity.",
+			Parameters: domain.SectorParameters{
+				RequiredComplianceLevel: "SOC1 Type II + SOC2 Type II + GDPR",
+				AllowedCertifications:   []string{"SOC1 Type II", "SOC2 Type II", "ISO 27001", "GDPR Compliant"},
+				MaxDebtToEquity:         1.30,
+				MinRunwayMonths:         18,
+				MinMarketPresenceYears:  3,
+				RequiredBackingTier:     "HR Tech Growth Equity",
+			},
+			Rules: []domain.SectorRule{
+				{
+					ID:            "srl_hr_1",
+					Dimension:     domain.DimensionComplianceSecurity,
+					Title:         "Cross-Border Payroll Tax Compliance & PII Isolation",
+					Instruction:   "Platform must guarantee statutory local tax calculation compliance across all operating tax jurisdictions.",
+					Weight:        10,
+					IsDealbreaker: true,
+				},
+			},
+		},
+	}
+
+	for _, sec := range taxonomy {
+		if !hasSlug(sec.Slug) {
+			_ = store.UpsertSector(ctx, sec)
 		}
 	}
 }

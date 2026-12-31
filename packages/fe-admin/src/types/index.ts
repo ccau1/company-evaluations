@@ -363,11 +363,20 @@ export interface StandardizedStatItem {
   stat: string;
 }
 
+export interface ScannedSource {
+  title: string;
+  url: string;
+  domain: string;
+  faviconUrl?: string;
+  summary?: string;
+}
+
 export interface StandardizedEvaluationOutput {
   total_score: number;
   stats: StandardizedStatItem[];
   labels: string[];
   synopsis: string;
+  sources?: ScannedSource[];
 }
 
 export interface CandidateCompany {
@@ -492,6 +501,10 @@ export interface EvaluationRun {
   executiveSummary?: string;
   standardizedOutput?: StandardizedEvaluationOutput;
   riskFlags: string[];
+  steeringNotes?: string[];
+  extraPrompt?: string;
+  fullReportMarkdown?: string;
+  scannedSources?: ScannedSource[];
   reportFileId?: string;
   errorMessage?: string;
   createdAt: string;

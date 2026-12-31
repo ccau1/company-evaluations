@@ -729,7 +729,7 @@ func buildArchetypeSystemPrompt(
 		}
 		b.WriteString("\n=== OUTPUT FORMAT ===\n")
 		b.WriteString("Respond strictly with a JSON object (no markdown fences) matching:\n")
-		b.WriteString(`{"score": 0-100, "verdict": "RECOMMENDED|CONDITIONAL|REJECTED", "eligibilityRecommended": true|false, "riskFlags": ["..."], "executiveSummary": "...", "standardized_output": {"total_score": 0-100, "stats": [{"label": "Runway", "stat": "36mo"}, {"label": "Debt/Equity", "stat": "0.42x"}, {"label": "Tenure", "stat": "7yr"}], "labels": ["SOC2 Type II", "ISO 27001"], "synopsis": "Concise 1-2 sentence vendor card synopsis."}, "findingsMarkdown": "## Executive Procurement Assessment\n..."}`)
+		b.WriteString(`{"total_score": 0-100, "verdict": "RECOMMENDED|CONDITIONAL|REJECTED", "eligibility_recommended": true|false, "stats": {"Debt/Equity": "0.45x", "Runway": "32mo", "Tenure": "6yr"}, "labels": ["SOC2 Type II", "ISO 27001"], "synopsis": "Concise 1-2 sentence vendor card synopsis.", "risk_flags": ["..."], "full_report": "# Executive Procurement Assessment\n\n## 1. Executive Summary\n...", "report_files": [{"fileName": "dossier-summary.json", "mimeType": "application/json", "category": "EXECUTIVE_BRIEF", "content": "..."}]}`)
 
 	default: // RESEARCHER
 		b.WriteString("=== MANDATORY LAYER-STACKED EVALUATION RULES ===\n")
@@ -769,6 +769,7 @@ func buildArchetypeUserPrompt(archetype domain.AgentArchetype, in CompileTeamInp
 	}
 	fmt.Fprintf(&b, "\nClient Expectations & Context:\n%s\n", in.Procurement.ClientExpectations)
 	fmt.Fprintf(&b, "\nCandidate Company Profile:\n%s\n", companyJSON)
+	b.WriteString("\n=== AUTONOMOUS AI RESEARCH MANDATE ===\nIf any of the candidate's metrics (debt-to-equity, cash runway, years in market, compliance certifications, backing, market footprint) are null or missing, you MUST autonomously research and estimate them based on the company's name, website URL, headquarter country, and sector benchmarks.\n")
 	switch archetype {
 	case domain.ArchetypeAuditor:
 		b.WriteString("\nNote: Researcher draft reports will be appended below for your Red-Team Audit critique.\n")

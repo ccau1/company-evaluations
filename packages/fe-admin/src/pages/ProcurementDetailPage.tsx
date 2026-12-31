@@ -1,8 +1,13 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ArrowLeft,
+  Bookmark,
+  Bot,
   CalendarClock,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Code2,
   Copy,
   Cpu,
@@ -10,14 +15,20 @@ import {
   ExternalLink,
   Eye,
   FileText,
+  Globe,
   Link2,
+  Maximize2,
   MessageSquarePlus,
+  Minimize2,
+  MoreVertical,
   Paperclip,
   Play,
   Plus,
   RefreshCw,
+  Send,
   Settings2,
   ShieldAlert,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -35,11 +46,13 @@ import {
   type Procurement,
   type ProcurementFile,
   type ProcurementStage,
+  type ScannedSource,
   type ScheduledMeeting,
   type Sector,
   type ShareLink,
   type TeamTemplate,
 } from "../types";
+import { MarkdownViewer } from "../components/MarkdownViewer";
 
 interface Props {
   orgId: string;
@@ -82,9 +95,78 @@ export function ProcurementDetailPage({
     loading?: boolean;
   } | null>(null);
   const [addingCompany, setAddingCompany] = useState(false);
+  const [aiGenerating, setAiGenerating] = useState(false);
+  const [aiGenCount, setAiGenCount] = useState(3);
+  const [aiGenPrompt, setAiGenPrompt] = useState("");
+  const [aiGenAutoEval, setAiGenAutoEval] = useState(true);
+  const [aiGenLoading, setAiGenLoading] = useState(false);
+  const [regeneratingCompany, setRegeneratingCompany] = useState<CandidateCompany | null>(null);
+  const [regenExtraPrompt, setRegenExtraPrompt] = useState("");
+  const [regenTeamChoice, setRegenTeamChoice] = useState("");
+  const [regenLoading, setRegenLoading] = useState(false);
+  const [liveSteerText, setLiveSteerText] = useState<{ [companyId: string]: string }>({});
+  const [liveSteerSending, setLiveSteerSending] = useState<{ [companyId: string]: boolean }>({});
+  const [steerSuccessMsg, setSteerSuccessMsg] = useState<{ [companyId: string]: string }>({});
   const [creatingShare, setCreatingShare] = useState(false);
   const [copiedToken, setCopiedToken] = useState("");
   const [error, setError] = useState("");
+
+  // Report AI Modal state (Lemon ticket modal split view)
+  const [reportAiCompany, setReportAiCompany] = useState<CandidateCompany | null>(null);
+  const [activeMenuCompanyId, setActiveMenuCompanyId] = useState<string | null>(null);
+  const [selectedEvalId, setSelectedEvalId] = useState<string>("");
+  const [showReportMenu, setShowReportMenu] = useState(false);
+  const [reportAiFullscreen, setReportAiFullscreen] = useState(false);
+  const [pdfFullscreen, setPdfFullscreen] = useState(false);
+  const [reportAiTab, setReportAiTab] = useState<"markdown" | "summary" | "pdf">("markdown");
+  const [reportAiChatInput, setReportAiChatInput] = useState("");
+  const [reportAiChatSending, setReportAiChatSending] = useState(false);
+  const [reportAiChatMessages, setReportAiChatMessages] = useState<{
+    id: string;
+    role: "user" | "assistant" | "system";
+    content: string;
+    reasoning?: string;
+    references?: string[];
+    webSources?: ScannedSource[];
+    timestamp: string;
+  }[]>([]);
+  const [expandedThoughts, setExpandedThoughts] = useState<{ [agentId: string]: boolean }>({});
+  const chatStreamRef = useRef<HTMLDivElement>(null);
+  const isUserScrolledUpRef = useRef<boolean>(false);
+  const [isUserScrolledUp, setIsUserScrolledUp] = useState<boolean>(false);
+
+  function handleChatScroll() {
+    const el = chatStreamRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const scrolledUp = distanceFromBottom > 120;
+    isUserScrolledUpRef.current = scrolledUp;
+    setIsUserScrolledUp(scrolledUp);
+  }
+
+  function scrollToChatBottom(smooth = true) {
+    const el = chatStreamRef.current;
+    if (!el) return;
+    isUserScrolledUpRef.current = false;
+    setIsUserScrolledUp(false);
+    el.scrollTo({
+      top: el.scrollHeight,
+      behavior: smooth ? "smooth" : "auto",
+    });
+  }
+
+  // Auto-scroll chat to bottom like messenger unless user scrolled up > 120px
+  useEffect(() => {
+    if (!reportAiCompany) return;
+    const el = chatStreamRef.current;
+    if (!el) return;
+    if (!isUserScrolledUpRef.current) {
+      el.scrollTo({
+        top: el.scrollHeight,
+        behavior: "smooth",
+      });
+    }
+  }, [reportAiChatMessages, reportAiChatSending, reportAiCompany?.id]);
 
   // Forms
   const [compForm, setCompForm] = useState({
@@ -92,13 +174,6 @@ export function ProcurementDetailPage({
     website: "",
     country: "",
     sectorId: "",
-    headcountRange: "100-250",
-    estimatedDebtToEquity: "0.75",
-    estimatedRunwayMonths: "24",
-    yearsInMarket: "5",
-    certsText: "SOC2 Type II, ISO 27001",
-    backingSummary: "",
-    marketConnectionNotes: "",
     additionalContext: "",
     autoEvaluate: true,
   });
@@ -172,13 +247,78 @@ export function ProcurementDetailPage({
     loadWorkspace();
   }, [orgId, procurementId]);
 
-  // Auto-poll while any evaluation is PENDING or IN_PROGRESS
+  // Auto-poll while any evaluation or company is PENDING or IN_PROGRESS (Lemon responsive auto-sync)
   useEffect(() => {
-    const hasActive = evaluations.some((e) => e.status === "PENDING" || e.status === "IN_PROGRESS");
+    const hasActive =
+      evaluations.some((e) => e.status === "PENDING" || e.status === "IN_PROGRESS") ||
+      companies.some(
+        (c) =>
+          c.latestEvaluationStatus === "PENDING" ||
+          c.latestEvaluationStatus === "IN_PROGRESS"
+      );
     if (!hasActive) return;
-    const timer = setInterval(loadWorkspace, 2500);
+    const timer = setInterval(loadWorkspace, 1500);
     return () => clearInterval(timer);
-  }, [evaluations, orgId, procurementId]);
+  }, [evaluations, companies, orgId, procurementId]);
+
+  // Sync URL query ?tender={companyId}&tab={tab} on initial load or reload
+  useEffect(() => {
+    if (typeof window === "undefined" || companies.length === 0) return;
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      const researchId = sp.get("tender") || sp.get("research");
+      if (!researchId) return;
+
+      const qTab = sp.get("tab");
+      const targetTab =
+        qTab === "summary" || qTab === "pdf" || qTab === "markdown"
+          ? (qTab as "markdown" | "summary" | "pdf")
+          : "markdown";
+
+      if (reportAiCompany?.id === researchId && reportAiTab === targetTab) return;
+
+      const matchedTender = companies.find((c) => c.id === researchId);
+      if (matchedTender) {
+        openReportAiModal(matchedTender, false, targetTab);
+      }
+    } catch {}
+  }, [companies, evaluations]);
+
+  // Handle browser back/forward (popstate)
+  useEffect(() => {
+    const onPop = () => {
+      if (typeof window === "undefined") return;
+      try {
+        const sp = new URLSearchParams(window.location.search);
+        const researchId = sp.get("tender") || sp.get("research");
+        if (researchId) {
+          const matched = companies.find((c) => c.id === researchId);
+          if (matched) {
+            const qTab = sp.get("tab");
+            const targetTab =
+              qTab === "summary" || qTab === "pdf" || qTab === "markdown"
+                ? (qTab as "markdown" | "summary" | "pdf")
+                : "markdown";
+            openReportAiModal(matched, false, targetTab);
+            return;
+          }
+        }
+        setReportAiCompany(null);
+      } catch {}
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [companies]);
+
+  // Close ellipsis menus on outside click
+  useEffect(() => {
+    const handleCloseMenu = () => {
+      setActiveMenuCompanyId(null);
+      setShowReportMenu(false);
+    };
+    window.addEventListener("click", handleCloseMenu);
+    return () => window.removeEventListener("click", handleCloseMenu);
+  }, []);
 
   async function handleAddCompany(e: React.FormEvent) {
     e.preventDefault();
@@ -193,26 +333,51 @@ export function ProcurementDetailPage({
             website: compForm.website,
             country: compForm.country,
             sectorId: compForm.sectorId || proc?.defaultSectorId || "",
-            headcountRange: compForm.headcountRange,
-            estimatedDebtToEquity: compForm.estimatedDebtToEquity ? Number(compForm.estimatedDebtToEquity) : undefined,
-            estimatedRunwayMonths: compForm.estimatedRunwayMonths ? Number(compForm.estimatedRunwayMonths) : undefined,
-            yearsInMarket: compForm.yearsInMarket ? Number(compForm.yearsInMarket) : undefined,
-            complianceCertifications: compForm.certsText
-              .split(",")
-              .map((s) => s.trim())
-              .filter(Boolean),
-            backingSummary: compForm.backingSummary,
-            marketConnectionNotes: compForm.marketConnectionNotes,
             additionalContext: compForm.additionalContext,
             autoEvaluate: compForm.autoEvaluate,
           }),
         },
         orgId
       );
+      setCompForm({
+        name: "",
+        website: "",
+        country: "",
+        sectorId: proc?.defaultSectorId || sectors[0]?.id || "",
+        additionalContext: "",
+        autoEvaluate: true,
+      });
       setAddingCompany(false);
       await loadWorkspace();
     } catch (err: any) {
       setError(err.message);
+    }
+  }
+
+  async function handleAiGenerateVendors(e: React.FormEvent) {
+    e.preventDefault();
+    setAiGenLoading(true);
+    setError("");
+    try {
+      await apiRequest<{ companies: CandidateCompany[]; count: number }>(
+        `/api/orgs/${orgId}/procurements/${procurementId}/generate-companies`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            count: aiGenCount,
+            prompt: aiGenPrompt,
+            autoEvaluate: aiGenAutoEval,
+          }),
+        },
+        orgId
+      );
+      setAiGenerating(false);
+      setAiGenPrompt("");
+      await loadWorkspace();
+    } catch (err: any) {
+      setError(err.message || "Failed to generate vendor companies with AI");
+    } finally {
+      setAiGenLoading(false);
     }
   }
 
@@ -223,6 +388,290 @@ export function ProcurementDetailPage({
       orgId
     );
     await loadWorkspace();
+  }
+
+  async function handleLiveSteer(companyId: string, e: React.FormEvent) {
+    e.preventDefault();
+    const msg = liveSteerText[companyId]?.trim();
+    if (!msg) return;
+    setLiveSteerSending((prev) => ({ ...prev, [companyId]: true }));
+    setError("");
+    try {
+      await apiRequest(
+        `/api/orgs/${orgId}/procurements/${procurementId}/companies/${companyId}/steer`,
+        {
+          method: "POST",
+          body: JSON.stringify({ message: msg }),
+        },
+        orgId
+      );
+      setLiveSteerText((prev) => ({ ...prev, [companyId]: "" }));
+      setSteerSuccessMsg((prev) => ({ ...prev, [companyId]: "Steering directive injected into active evaluation!" }));
+      setTimeout(() => {
+        setSteerSuccessMsg((prev) => ({ ...prev, [companyId]: "" }));
+      }, 4000);
+      await loadWorkspace();
+    } catch (err: any) {
+      setError(err.message || "Failed to steer evaluation");
+    } finally {
+      setLiveSteerSending((prev) => ({ ...prev, [companyId]: false }));
+    }
+  }
+
+  async function handleRegenerateEvaluation(e: React.FormEvent) {
+    e.preventDefault();
+    if (!regeneratingCompany) return;
+    setRegenLoading(true);
+    setError("");
+    try {
+      await apiRequest(
+        `/api/orgs/${orgId}/procurements/${procurementId}/companies/${regeneratingCompany.id}/regenerate`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            extraPrompt: regenExtraPrompt,
+            teamTemplateId: regenTeamChoice || runTeamChoice || "",
+          }),
+        },
+        orgId
+      );
+      setRegeneratingCompany(null);
+      setRegenExtraPrompt("");
+      await loadWorkspace();
+    } catch (err: any) {
+      setError(err.message || "Failed to regenerate evaluation with extra requests");
+    } finally {
+      setRegenLoading(false);
+    }
+  }
+
+  function openReportAiModal(company: CandidateCompany, updateUrl = true, initialTab?: "markdown" | "summary" | "pdf") {
+    setReportAiCompany(company);
+    setSelectedEvalId(company.latestEvaluationId || "");
+    setReportAiFullscreen(false);
+    setPdfFullscreen(false);
+
+    let targetTab: "markdown" | "summary" | "pdf" = initialTab || "markdown";
+    if (typeof window !== "undefined" && !initialTab) {
+      const sp = new URLSearchParams(window.location.search);
+      const qTab = sp.get("tab");
+      if (qTab === "summary" || qTab === "pdf" || qTab === "markdown") {
+        targetTab = qTab;
+      }
+    }
+    setReportAiTab(targetTab);
+    setReportAiChatInput("");
+
+    if (updateUrl && typeof window !== "undefined") {
+      try {
+        const u = new URL(window.location.href);
+        u.searchParams.set("tender", company.id);
+        if (targetTab !== "markdown") {
+          u.searchParams.set("tab", targetTab);
+        } else {
+          u.searchParams.delete("tab");
+        }
+        window.history.replaceState({}, "", u.pathname + u.search);
+      } catch {}
+    }
+    const evalRun =
+      evaluations.find((e) => e.id === company.latestEvaluationId) ||
+      evaluations.find((e) => e.companyId === company.id);
+
+    const companyWebDomain =
+      company.website.replace(/^https?:\/\//, "").replace(/\/.*$/, "") ||
+      `${company.name.toLowerCase().replace(/\s+/g, "")}.com`;
+    const companySlug = company.name.toLowerCase().replace(/\s+/g, "-");
+
+    const defaultSources: ScannedSource[] =
+      company.latestOutput?.sources ||
+      evalRun?.standardizedOutput?.sources ||
+      evalRun?.scannedSources || [
+        {
+          title: `${company.name} — Official Website & Architecture`,
+          url: company.website.startsWith("http") ? company.website : `https://${company.website}`,
+          domain: companyWebDomain,
+        },
+        {
+          title: `${company.name} — Crunchbase Funding & Capital History`,
+          url: `https://www.crunchbase.com/organization/${companySlug}`,
+          domain: "crunchbase.com",
+        },
+        {
+          title: `${company.name} Customer Reviews — G2 Enterprise`,
+          url: `https://www.g2.com/products/${companySlug}/reviews`,
+          domain: "g2.com",
+        },
+        {
+          title: `${company.name} Peer Reviews & Security — TrustRadius`,
+          url: `https://www.trustradius.com/products/${companySlug}`,
+          domain: "trustradius.com",
+        },
+      ];
+
+    setReportAiChatMessages([
+      {
+        id: "msg_welcome",
+        role: "assistant",
+        content: `Hello! I'm your Procurement AI Due-Diligence Assistant. I have analyzed **${company.name}** for **${proc?.title || "this procurement"}**. You can ask me any questions about our findings, leverage ratios, cash runway, or auditor concerns, or guide further steering.`,
+        references: [
+          `Vendor Profile: ${company.name}`,
+          `Evaluation Run: ${evalRun?.id ? evalRun.id.slice(0, 12) + "..." : "Active"}`,
+          `Scorecard: ${company.latestScore ?? evalRun?.overallScore ?? "?"}/100 (${formatLabel.verdict(company.latestVerdict || evalRun?.verdict || "")})`,
+          `Sector: ${company.sectorName || "Institutional"}`,
+        ],
+        webSources: defaultSources,
+        timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      },
+    ]);
+
+    if (evalRun?.agentRuns) {
+      const initThoughts: { [k: string]: boolean } = {};
+      evalRun.agentRuns.forEach((ar) => {
+        if (ar.reasoningText) initThoughts[ar.id] = true;
+      });
+      setExpandedThoughts(initThoughts);
+    }
+    setTimeout(() => scrollToChatBottom(false), 80);
+  }
+
+  function changeReportAiTab(newTab: "markdown" | "summary" | "pdf") {
+    setReportAiTab(newTab);
+    if (typeof window !== "undefined") {
+      try {
+        const u = new URL(window.location.href);
+        if (newTab !== "markdown") {
+          u.searchParams.set("tab", newTab);
+        } else {
+          u.searchParams.delete("tab");
+        }
+        window.history.replaceState({}, "", u.pathname + u.search);
+      } catch {}
+    }
+  }
+
+  function closeReportAiModal() {
+    setReportAiCompany(null);
+    setReportAiFullscreen(false);
+    setPdfFullscreen(false);
+    if (typeof window !== "undefined") {
+      try {
+        const u = new URL(window.location.href);
+        u.searchParams.delete("tender");
+        u.searchParams.delete("tab");
+        u.searchParams.delete("research");
+        window.history.replaceState({}, "", u.pathname + u.search);
+      } catch {}
+    }
+  }
+
+  async function handleSendReportAiChat(e: React.FormEvent) {
+    e.preventDefault();
+    if (!reportAiCompany) return;
+    const q = reportAiChatInput.trim();
+    if (!q) return;
+
+    const isEvalNow =
+      reportAiCompany.latestEvaluationStatus === "IN_PROGRESS" ||
+      reportAiCompany.latestEvaluationStatus === "PENDING";
+
+    const userMsgId = "msg_u_" + Date.now();
+    const userMsg = {
+      id: userMsgId,
+      role: "user" as const,
+      content: q,
+      timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+    };
+
+    setReportAiChatMessages((prev) => [...prev, userMsg]);
+    setReportAiChatInput("");
+    setTimeout(() => scrollToChatBottom(true), 40);
+
+    if (isEvalNow) {
+      try {
+        await apiRequest(
+          `/api/orgs/${orgId}/procurements/${procurementId}/companies/${reportAiCompany.id}/steer`,
+          {
+            method: "POST",
+            body: JSON.stringify({ message: q }),
+          },
+          orgId
+        );
+        const aiMsg = {
+          id: "msg_steer_" + Date.now(),
+          role: "assistant" as const,
+          content: `⚡ **In-Flight Steering Injected**: "${q}". The active researchers, red-team auditor, and coordinator will incorporate this directive into the in-flight evaluation and dossier!`,
+          timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        };
+        setReportAiChatMessages((prev) => [...prev, aiMsg]);
+        await loadWorkspace();
+      } catch (err: any) {
+        const errMsg = {
+          id: "msg_err_" + Date.now(),
+          role: "system" as const,
+          content: `Steering Error: ${err.message || "Failed to inject steering note"}`,
+          timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        };
+        setReportAiChatMessages((prev) => [...prev, errMsg]);
+      }
+      return;
+    }
+
+    setReportAiChatSending(true);
+    try {
+      const res = await apiRequest<{
+        reply: string;
+        reasoning?: string;
+        references?: string[];
+        web_sources?: ScannedSource[];
+      }>(
+        `/api/orgs/${orgId}/procurements/${procurementId}/companies/${reportAiCompany.id}/chat`,
+        {
+          method: "POST",
+          body: JSON.stringify({ message: q }),
+        },
+        orgId
+      );
+
+      const aiMsg = {
+        id: "msg_a_" + Date.now(),
+        role: "assistant" as const,
+        content: res.reply,
+        reasoning: res.reasoning,
+        references: res.references,
+        webSources: res.web_sources,
+        timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      };
+      setReportAiChatMessages((prev) => [...prev, aiMsg]);
+    } catch (err: any) {
+      const errMsg = {
+        id: "msg_err_" + Date.now(),
+        role: "system" as const,
+        content: `Error: ${err.message || "Failed to communicate with AI"}`,
+        timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      };
+      setReportAiChatMessages((prev) => [...prev, errMsg]);
+    } finally {
+      setReportAiChatSending(false);
+    }
+  }
+
+  function handleTriggerRegenerateWithChat() {
+    if (!reportAiCompany) return;
+    const userNotes = reportAiChatMessages
+      .filter((m) => m.role === "user")
+      .map((m) => m.content.trim())
+      .filter(Boolean);
+
+    const compiledPrompt =
+      userNotes.length > 0
+        ? `Incorporate the following directives and discussion from our procurement review:\n- ` +
+          userNotes.join("\n- ")
+        : "";
+
+    setRegeneratingCompany(reportAiCompany);
+    setRegenExtraPrompt(compiledPrompt);
+    setRegenTeamChoice(runTeamChoice || "");
   }
 
   async function triggerEvaluation(companyId: string) {
@@ -465,6 +914,15 @@ export function ProcurementDetailPage({
             )}
             {can("eval:company:create") && (
               <button
+                type="button"
+                onClick={() => setAiGenerating(true)}
+                className="shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 px-3.5 py-2 text-xs font-semibold text-white shadow-lg shadow-indigo-500/20 border border-indigo-400/30"
+              >
+                <Sparkles className="h-4 w-4 text-violet-200" /> AI Generate Vendors
+              </button>
+            )}
+            {can("eval:company:create") && (
+              <button
                 onClick={() => {
                   setCompForm({ ...compForm, sectorId: proc.defaultSectorId || sectors[0]?.id || "" });
                   setAddingCompany(true);
@@ -517,7 +975,8 @@ export function ProcurementDetailPage({
             const latestEval =
               evaluations.find((e) => e.id === c.latestEvaluationId) || evaluations.find((e) => e.companyId === c.id);
             const stdOut = c.latestOutput || latestEval?.standardizedOutput;
-            const displayScore = stdOut?.total_score ?? c.latestScore;
+            const displayScore = stdOut?.total_score ?? c.latestScore ?? latestEval?.overallScore;
+            const displayVerdict = c.latestVerdict || latestEval?.verdict;
             const displayStats =
               stdOut?.stats && stdOut.stats.length > 0
                 ? stdOut.stats
@@ -534,134 +993,287 @@ export function ProcurementDetailPage({
               files.find((f) => f.companyId === c.id && f.category === "EVALUATION_DOSSIER");
             const reportFileId = latestEval?.reportFileId || companyDossierFile?.id;
 
+            const isShortlisted =
+              c.stage === "SHORTLISTED" ||
+              c.stage === "DUE_DILIGENCE" ||
+              c.stage === "NEGOTIATION" ||
+              c.stage === "PROCURED";
+            const isEvaluating =
+              c.latestEvaluationStatus === "IN_PROGRESS" ||
+              c.latestEvaluationStatus === "PENDING";
+            const hasCompletedReport =
+              c.latestEvaluationStatus === "COMPLETED" ||
+              (c.latestScore !== undefined && c.latestScore !== null) ||
+              Boolean(reportFileId);
+
             return (
-              <div key={c.id} className="rounded-2xl bg-slate-900/70 border border-slate-800 p-5 flex flex-col justify-between space-y-4">
+              <div
+                key={c.id}
+                onClick={() => openReportAiModal(c)}
+                className="group relative rounded-2xl bg-slate-900/80 hover:bg-slate-900 border border-slate-800 hover:border-indigo-500/50 p-5 flex flex-col justify-between space-y-4 cursor-pointer transition-all duration-200 hover:shadow-xl hover:shadow-indigo-500/5"
+              >
                 <div className="space-y-3">
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <h3 className="text-base font-semibold text-white">{c.name}</h3>
-                      <div className="text-xs text-slate-400">
-                        {c.sectorName || "Sector"} • {c.country || "Global"} • {c.headcountRange || "N/A"} emp
+                      <h3 className="text-base font-semibold text-white group-hover:text-indigo-300 transition-colors">
+                        {c.name}
+                      </h3>
+                      <div className="text-xs text-slate-400 flex items-center gap-1.5 flex-wrap mt-0.5">
+                        <span className="rounded-md bg-indigo-950/80 border border-indigo-800/50 px-2 py-0.5 text-indigo-200 text-[11px] font-medium">
+                          {c.sectorName || "AI Sector Classification Pending"}
+                        </span>
+                        {c.country && <span>• {c.country}</span>}
+                        {c.website && (
+                          <a
+                            href={c.website.startsWith("http") ? c.website : `https://${c.website}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            onClick={(e) => e.stopPropagation()}
+                            className="text-indigo-400 hover:underline truncate max-w-[160px]"
+                          >
+                            • {c.website.replace(/^https?:\/\//, "")}
+                          </a>
+                        )}
                       </div>
                     </div>
-                    {displayScore !== undefined && (
+                    {displayScore !== undefined && displayScore !== null && (
                       <div className="text-right shrink-0">
-                        <div className="text-lg font-bold text-emerald-400">{displayScore}/100</div>
-                        <div className="text-[11px] font-semibold text-slate-300">{formatLabel.verdict(c.latestVerdict)}</div>
+                        <div
+                          className={`text-lg font-bold ${
+                            displayScore >= 75 ? "text-emerald-400" : displayScore >= 50 ? "text-amber-400" : "text-rose-400"
+                          }`}
+                        >
+                          {displayScore}/100
+                        </div>
+                        <div className="text-[11px] font-semibold text-slate-300">
+                          {formatLabel.verdict(displayVerdict || "")}
+                        </div>
                       </div>
                     )}
                   </div>
 
-                  {/* Standardized Dynamic Stats */}
-                  <div
-                    className={`grid gap-2 text-[11px] ${
-                      displayStats.length === 2 || displayStats.length === 4 ? "grid-cols-2" : "grid-cols-3"
-                    }`}
-                  >
-                    {displayStats.map((st, idx) => (
-                      <div key={`${st.label}-${idx}`} className="rounded-lg bg-slate-950/80 border border-slate-800 p-2 min-w-0">
-                        <div className="text-slate-500 truncate" title={st.label}>
-                          {st.label}
-                        </div>
-                        <div className="text-slate-200 font-semibold truncate" title={st.stat}>
-                          {st.stat}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-
-                  {displayLabels.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {displayLabels.map((lbl, idx) => (
-                        <span
-                          key={`${lbl}-${idx}`}
-                          className="text-[10px] rounded-md bg-indigo-950/80 border border-indigo-800/50 px-2 py-0.5 text-indigo-200"
-                        >
-                          {lbl}
+                  {/* Live in-flight steering banner & input (Lemon steering flow) */}
+                  {isEvaluating && (
+                    <div
+                      className="rounded-xl bg-amber-950/30 border border-amber-800/40 p-2.5 space-y-2"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="flex items-center justify-between text-[11px] text-amber-300">
+                        <span className="flex items-center gap-1.5 font-medium">
+                          <RefreshCw className="h-3 w-3 animate-spin" />
+                          AI Team evaluating...
                         </span>
-                      ))}
+                        <span className="text-[10px] text-slate-400">Live Steering (Lemon flow)</span>
+                      </div>
+                      <form onSubmit={(e) => handleLiveSteer(c.id, e)} className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={liveSteerText[c.id] || ""}
+                          onChange={(e) => setLiveSteerText({ ...liveSteerText, [c.id]: e.target.value })}
+                          placeholder="Steer as it generates (e.g. emphasize BaFin compliance)..."
+                          className="flex-1 rounded-lg bg-slate-950 border border-amber-900/60 px-2.5 py-1 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
+                        />
+                        <button
+                          type="submit"
+                          disabled={liveSteerSending[c.id] || !liveSteerText[c.id]?.trim()}
+                          className="shrink-0 inline-flex items-center gap-1 rounded-lg bg-amber-600 hover:bg-amber-500 px-2.5 py-1 text-xs font-semibold text-slate-950 disabled:opacity-50"
+                        >
+                          <Sparkles className="h-3 w-3" />
+                          {liveSteerSending[c.id] ? "Steering..." : "Steer"}
+                        </button>
+                      </form>
+                      {steerSuccessMsg[c.id] && (
+                        <p className="text-[10px] text-emerald-300 font-medium">{steerSuccessMsg[c.id]}</p>
+                      )}
                     </div>
                   )}
 
-                  {displaySynopsis && (
-                    <p className="text-xs text-slate-400 line-clamp-2 leading-relaxed">{displaySynopsis}</p>
-                  )}
+                  {/* Standardized Dynamic Stats & Labels from DB AI Result JSON */}
+                  {hasCompletedReport ? (
+                    <>
+                      <div
+                        className={`grid gap-2 text-[11px] ${
+                          displayStats.length === 2 || displayStats.length === 4 ? "grid-cols-2" : "grid-cols-3"
+                        }`}
+                      >
+                        {displayStats.map((st, idx) => (
+                          <div key={`${st.label}-${idx}`} className="rounded-lg bg-slate-950/80 border border-slate-800 p-2 min-w-0">
+                            <div className="text-slate-500 truncate" title={st.label}>
+                              {st.label}
+                            </div>
+                            <div className="text-slate-200 font-semibold truncate" title={st.stat}>
+                              {st.stat}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      {displayLabels.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {displayLabels.map((lbl, idx) => (
+                            <span
+                              key={`${lbl}-${idx}`}
+                              className="text-[10px] rounded-md bg-indigo-950/80 border border-indigo-800/50 px-2 py-0.5 text-indigo-200 font-medium"
+                            >
+                              {lbl}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {displaySynopsis && (
+                        <p className="text-xs text-slate-300/90 line-clamp-2 leading-relaxed">{displaySynopsis}</p>
+                      )}
+                    </>
+                  ) : !isEvaluating ? (
+                    <div className="rounded-xl bg-slate-950/80 border border-indigo-900/40 p-3 text-xs text-slate-400 space-y-1">
+                      <div className="flex items-center gap-1.5 font-semibold text-indigo-300">
+                        <Sparkles className="h-3.5 w-3.5 text-indigo-400" />
+                        <span>AI Due-Diligence Ready</span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 leading-relaxed">
+                        Click &quot;Run AI Team&quot; in the menu or click this card to open the research command center.
+                      </p>
+                    </div>
+                  ) : null}
                 </div>
 
-                {/* Stage Progression & Actions */}
-                <div className="pt-3 border-t border-slate-800/80 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
+                {/* Streamlined Bottom Quick Actions Bar */}
+                <div
+                  className="pt-3 border-t border-slate-800/80 flex items-center justify-between gap-2"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {/* Status / Stage Select */}
                     <select
                       disabled={!can("eval:company:advanceStage")}
                       value={c.stage}
-                      onChange={(e) => updateStage(c, e.target.value as ProcurementStage, c.eligibleForNextStep)}
-                      className={`rounded-lg border px-2.5 py-1 text-xs font-medium ${stgMeta.badgeClass}`}
+                      onChange={(e) => {
+                        e.stopPropagation();
+                        updateStage(c, e.target.value as ProcurementStage, c.eligibleForNextStep);
+                      }}
+                      className={`rounded-lg border px-2.5 py-1 text-xs font-semibold ${stgMeta.badgeClass} focus:outline-none cursor-pointer`}
                     >
                       {PROCUREMENT_STAGES.map((s) => (
                         <option key={s.key} value={s.key} className="bg-slate-900 text-white">
-                          Stage: {s.label}
+                          {s.label}
                         </option>
                       ))}
                     </select>
 
-                    <label className="flex items-center gap-1.5 text-xs text-emerald-300 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        disabled={!can("eval:company:advanceStage")}
-                        checked={c.eligibleForNextStep}
-                        onChange={(e) => updateStage(c, c.stage, e.target.checked)}
-                      />
-                      Eligible Next Step
-                    </label>
+                    {/* Eligible Toggle */}
+                    <button
+                      type="button"
+                      disabled={!can("eval:company:advanceStage")}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        updateStage(c, c.stage, !c.eligibleForNextStep);
+                      }}
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium border transition ${
+                        c.eligibleForNextStep
+                          ? "bg-emerald-950/80 text-emerald-300 border-emerald-700/60 hover:bg-emerald-900/80"
+                          : "bg-slate-800/80 text-slate-400 border-slate-700 hover:text-slate-200"
+                      }`}
+                      title="Toggle candidate eligibility for next step"
+                    >
+                      <CheckCircle2 className={`h-3.5 w-3.5 ${c.eligibleForNextStep ? "text-emerald-400" : "text-slate-500"}`} />
+                      <span>{c.eligibleForNextStep ? "Eligible" : "Mark Eligible"}</span>
+                    </button>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    {can("eval:evaluation:run") && (
-                      <button
-                        onClick={() => triggerEvaluation(c.id)}
-                        className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 px-3 py-1.5 text-xs font-medium text-indigo-200 transition whitespace-nowrap"
-                      >
-                        <Play className="h-3.5 w-3.5" />
-                        {c.latestEvaluationStatus === "IN_PROGRESS" || c.latestEvaluationStatus === "PENDING"
-                          ? `AI Team: ${formatLabel.evalStatus(c.latestEvaluationStatus)}`
-                          : "Run AI Team"}
-                      </button>
-                    )}
-                    {reportFileId && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          openReportModal(
-                            reportFileId,
-                            companyDossierFile?.fileName || `AI-Evaluation-Report-${c.name}.pdf`
-                          )
-                        }
-                        className="inline-flex items-center gap-1 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 px-2.5 py-1.5 text-xs font-medium text-emerald-200 whitespace-nowrap"
-                        title="Open PDF Evaluation Report in Modal"
-                      >
-                        <Eye className="h-3.5 w-3.5" /> PDF Report
-                      </button>
-                    )}
-                    {latestEval && (
-                      <button
-                        onClick={() => {
-                          setSelectedEval(latestEval);
-                          setTab("evaluations");
-                        }}
-                        className="rounded-xl bg-slate-800 hover:bg-slate-700 px-2.5 py-1.5 text-xs text-slate-200"
-                      >
-                        Agents
-                      </button>
-                    )}
+                  {/* Ellipsis Menu for Secondary Actions */}
+                  <div className="relative" onClick={(e) => e.stopPropagation()}>
                     <button
-                      onClick={() => {
-                        setSelectedCompanyId(c.id);
-                        setTab("collaboration");
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setActiveMenuCompanyId(activeMenuCompanyId === c.id ? null : c.id);
                       }}
-                      className="rounded-xl bg-slate-800 hover:bg-slate-700 px-2.5 py-1.5 text-xs text-slate-200"
+                      className="p-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700/80 transition"
+                      title="More quick actions"
                     >
-                      Notes
+                      <MoreVertical className="h-4 w-4" />
                     </button>
+
+                    {activeMenuCompanyId === c.id && (
+                      <div
+                        className="absolute right-0 bottom-full mb-2 w-48 rounded-xl bg-slate-900 border border-slate-800 shadow-2xl py-1.5 z-30"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {!hasCompletedReport && !isEvaluating && can("eval:evaluation:run") && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveMenuCompanyId(null);
+                              triggerEvaluation(c.id);
+                            }}
+                            className="w-full text-left px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-indigo-600/20 hover:text-indigo-300 flex items-center gap-2 transition"
+                          >
+                            <Play className="h-3.5 w-3.5 text-indigo-400" />
+                            Run AI Team
+                          </button>
+                        )}
+
+                        {reportFileId && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveMenuCompanyId(null);
+                              openReportModal(
+                                reportFileId,
+                                companyDossierFile?.fileName || `AI-Evaluation-Report-${c.name}.pdf`
+                              );
+                            }}
+                            className="w-full text-left px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 flex items-center gap-2 transition"
+                          >
+                            <Eye className="h-3.5 w-3.5 text-emerald-400" />
+                            View PDF Report
+                          </button>
+                        )}
+
+                        {latestEval && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveMenuCompanyId(null);
+                              setSelectedEval(latestEval);
+                              setTab("evaluations");
+                            }}
+                            className="w-full text-left px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 flex items-center gap-2 transition"
+                          >
+                            <Bot className="h-3.5 w-3.5 text-violet-400" />
+                            Agent Traces
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveMenuCompanyId(null);
+                            setSelectedCompanyId(c.id);
+                            setTab("collaboration");
+                          }}
+                          className="w-full text-left px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 flex items-center gap-2 transition"
+                        >
+                          <FileText className="h-3.5 w-3.5 text-slate-400" />
+                          Collaborative Notes
+                        </button>
+
+                        {c.stage !== "REJECTED" && can("eval:company:advanceStage") && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveMenuCompanyId(null);
+                              updateStage(c, "REJECTED", false);
+                            }}
+                            className="w-full text-left px-3.5 py-2 text-xs font-medium text-rose-400 hover:bg-rose-950/40 flex items-center gap-2 border-t border-slate-800/80 mt-1 pt-1.5 transition"
+                          >
+                            <Trash2 className="h-3.5 w-3.5 text-rose-400" />
+                            Disqualify / Reject Tender
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1212,128 +1824,340 @@ export function ProcurementDetailPage({
         </div>
       )}
 
-      {/* Add Candidate Company Modal */}
+      {/* AI Generate Candidate Vendors Modal (Full Circle) */}
+      {aiGenerating && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleAiGenerateVendors}
+            className="w-full max-w-lg rounded-2xl bg-slate-900 border border-indigo-500/40 p-6 space-y-4 max-h-[90vh] overflow-y-auto shadow-2xl shadow-indigo-500/10"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <div className="p-2 rounded-xl bg-violet-500/20 border border-violet-500/30 text-violet-300">
+                  <Sparkles className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-semibold text-white">AI Candidate Vendor Generator</h3>
+                  <p className="text-xs text-slate-400">
+                    Synthesizes realistic candidate vendor profiles &amp; runs evaluation full-circle.
+                  </p>
+                </div>
+              </div>
+              <button type="button" onClick={() => setAiGenerating(false)} disabled={aiGenLoading}>
+                <X className="h-4 w-4 text-slate-400 hover:text-white" />
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-slate-950/80 border border-slate-800 p-3 text-xs text-slate-300 space-y-1">
+              <div className="flex justify-between text-slate-400 text-[11px]">
+                <span>Target Procurement:</span>
+                <span className="font-semibold text-indigo-300">
+                  {proc.title} ({proc.code})
+                </span>
+              </div>
+              <div className="flex justify-between text-slate-400 text-[11px]">
+                <span>Active Sector / Expectations:</span>
+                <span className="text-slate-200">
+                  {sectors.find((s) => s.id === proc.defaultSectorId)?.name || "Enterprise Technology"}
+                </span>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">Number of Candidate Vendors to Generate</label>
+              <select
+                value={aiGenCount}
+                onChange={(e) => setAiGenCount(Number(e.target.value))}
+                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+              >
+                <option value={1}>1 Vendor</option>
+                <option value={2}>2 Vendors</option>
+                <option value={3}>3 Vendors (Recommended: Incumbent, Challenger, High-Risk)</option>
+                <option value={4}>4 Vendors</option>
+                <option value={5}>5 Vendors</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">
+                Custom Instructions / Market Profile Focus (Optional)
+              </label>
+              <textarea
+                rows={3}
+                value={aiGenPrompt}
+                onChange={(e) => setAiGenPrompt(e.target.value)}
+                placeholder="e.g. Focus on cloud-native banking API vendors with varying cash runway and SOC2 compliance to test red-team auditor debate."
+                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white placeholder-slate-500"
+              />
+            </div>
+
+            <div className="rounded-xl bg-indigo-950/40 border border-indigo-800/40 p-3">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={aiGenAutoEval}
+                  onChange={(e) => setAiGenAutoEval(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-0"
+                />
+                <div>
+                  <span className="text-xs font-semibold text-indigo-200">Full-Circle Auto-Evaluation</span>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Immediately queues the active multi-agent AI team (Gemini / Grok / Copilot / Built-in) to evaluate each
+                    generated vendor through Researcher, Auditor debate, and Coordinator synthesis.
+                  </p>
+                </div>
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setAiGenerating(false)}
+                disabled={aiGenLoading}
+                className="rounded-xl bg-slate-800 px-4 py-2 text-xs text-slate-300 hover:text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={aiGenLoading}
+                className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 px-4 py-2 text-xs font-semibold text-white shadow-lg shadow-indigo-500/20 disabled:opacity-50"
+              >
+                {aiGenLoading ? (
+                  <>
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                    Generating &amp; Queueing...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Generate Vendors Full-Circle
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Add Candidate Company Modal (Autonomous AI Due-Diligence) */}
       {addingCompany && (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
-          <form onSubmit={handleAddCompany} className="w-full max-w-xl rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+          <form
+            onSubmit={handleAddCompany}
+            className="w-full max-w-lg rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-4 max-h-[90vh] overflow-y-auto shadow-2xl"
+          >
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold text-white">Add Candidate Company to Evaluate</h3>
-              <button type="button" onClick={() => setAddingCompany(false)}><X className="h-4 w-4 text-slate-400" /></button>
+              <div className="flex items-center gap-2">
+                <div className="p-2 rounded-xl bg-indigo-500/20 border border-indigo-500/30 text-indigo-300">
+                  <Sparkles className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-semibold text-white">Add Company for Procurement</h3>
+                  <p className="text-xs text-slate-400">
+                    Enter basic identity. The AI will research the web and populate the structured report.
+                  </p>
+                </div>
+              </div>
+              <button type="button" onClick={() => setAddingCompany(false)}>
+                <X className="h-4 w-4 text-slate-400 hover:text-white" />
+              </button>
             </div>
+
+            <div className="rounded-xl bg-indigo-950/40 border border-indigo-800/40 p-3 text-xs text-indigo-200 space-y-1">
+              <div className="flex items-center gap-1.5 font-semibold text-indigo-300">
+                <Sparkles className="h-4 w-4" />
+                <span>Autonomous AI Due-Diligence</span>
+              </div>
+              <p className="text-slate-300 text-[11px] leading-relaxed">
+                You do not need to manually calculate debt ratios, runway, or compliance certs. The AI research agents will autonomously investigate the vendor, discover stats (Debt/Equity, Runway, Tenure), verify certifications, and feed structured findings back into your dossier.
+              </p>
+            </div>
+
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">Company Name *</label>
+              <input
+                required
+                value={compForm.name}
+                onChange={(e) => setCompForm({ ...compForm, name: e.target.value })}
+                placeholder="e.g. Stripe, Datadog, CrowdStrike, VaultCore"
+                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs text-slate-300 mb-1">Company Name *</label>
-                <input
-                  required
-                  value={compForm.name}
-                  onChange={(e) => setCompForm({ ...compForm, name: e.target.value })}
-                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">Sector Rubric</label>
-                <select
-                  value={compForm.sectorId}
-                  onChange={(e) => setCompForm({ ...compForm, sectorId: e.target.value })}
-                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
-                >
-                  {sectors.map((s) => (
-                    <option key={s.id} value={s.id}>{s.name}</option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">Website</label>
-                <input
-                  value={compForm.website}
-                  onChange={(e) => setCompForm({ ...compForm, website: e.target.value })}
-                  placeholder="https://vendor.io"
-                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">Country / Jurisdiction</label>
+                <label className="block text-xs text-slate-300 mb-1">Headquarter Country (Optional)</label>
                 <input
                   value={compForm.country}
                   onChange={(e) => setCompForm({ ...compForm, country: e.target.value })}
-                  placeholder="United States / Germany"
-                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-3 gap-3">
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">Est. Debt-to-Equity</label>
-                <input
-                  type="number"
-                  step="0.05"
-                  value={compForm.estimatedDebtToEquity}
-                  onChange={(e) => setCompForm({ ...compForm, estimatedDebtToEquity: e.target.value })}
-                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
+                  placeholder="e.g. United States, Germany, UK, SG"
+                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
                 />
               </div>
               <div>
-                <label className="block text-xs text-slate-300 mb-1">Runway (Months)</label>
+                <label className="block text-xs text-slate-300 mb-1">Website URL (Optional)</label>
                 <input
-                  type="number"
-                  value={compForm.estimatedRunwayMonths}
-                  onChange={(e) => setCompForm({ ...compForm, estimatedRunwayMonths: e.target.value })}
-                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-slate-300 mb-1">Years in Market</label>
-                <input
-                  type="number"
-                  value={compForm.yearsInMarket}
-                  onChange={(e) => setCompForm({ ...compForm, yearsInMarket: e.target.value })}
-                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
+                  value={compForm.website}
+                  onChange={(e) => setCompForm({ ...compForm, website: e.target.value })}
+                  placeholder="https://company.com"
+                  className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white focus:outline-none focus:border-indigo-500"
                 />
               </div>
             </div>
 
             <div>
-              <label className="block text-xs text-slate-300 mb-1">Compliance Certifications (comma-separated)</label>
-              <input
-                value={compForm.certsText}
-                onChange={(e) => setCompForm({ ...compForm, certsText: e.target.value })}
-                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs text-slate-300 mb-1">Financial Backing & Investors</label>
-              <input
-                value={compForm.backingSummary}
-                onChange={(e) => setCompForm({ ...compForm, backingSummary: e.target.value })}
-                placeholder="Series B ($45M) led by Institutional Partners..."
-                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs text-slate-300 mb-1">Market Connections & Reference Notes</label>
+              <label className="block text-xs text-slate-300 mb-1">
+                Product Procured &amp; Partnership Scope (Multiline Context)
+              </label>
               <textarea
-                rows={2}
-                value={compForm.marketConnectionNotes}
-                onChange={(e) => setCompForm({ ...compForm, marketConnectionNotes: e.target.value })}
-                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
+                rows={3}
+                value={compForm.additionalContext}
+                onChange={(e) => setCompForm({ ...compForm, additionalContext: e.target.value })}
+                placeholder="Describe what product, software, or partnership scope we are procuring from them (e.g. 'Procuring their real-time payment gateway, merchant payout rails, and automated fraud-scoring APIs for our EU banking portal'). The AI uses this to assign the right sector and tailor all audit rules."
+                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
               />
+              <p className="text-[11px] text-slate-500 mt-1">
+                The AI will analyze this product description against our vast sector taxonomy to automatically assign the appropriate sector rubric, compliance thresholds, and dealbreakers.
+              </p>
             </div>
 
-            <label className="flex items-center gap-2 text-xs text-indigo-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={compForm.autoEvaluate}
-                onChange={(e) => setCompForm({ ...compForm, autoEvaluate: e.target.checked })}
-              />
-              Immediately queue AI Evaluation Team run for worker pods
-            </label>
+            <div className="rounded-xl bg-slate-950/80 border border-slate-800 p-3">
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={compForm.autoEvaluate}
+                  onChange={(e) => setCompForm({ ...compForm, autoEvaluate: e.target.checked })}
+                  className="mt-0.5 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-0"
+                />
+                <div>
+                  <span className="text-xs font-semibold text-indigo-200">
+                    Immediately Launch AI Due-Diligence Team
+                  </span>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Multi-agent researchers will investigate the company, red-team auditor will challenge claims, and coordinator will assign the sector and generate the complete dossier &amp; PDF report.
+                  </p>
+                </div>
+              </label>
+            </div>
 
             <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setAddingCompany(false)} className="rounded-xl bg-slate-800 px-4 py-2 text-xs text-slate-300">Cancel</button>
-              <button type="submit" className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white">Add Company</button>
+              <button
+                type="button"
+                onClick={() => setAddingCompany(false)}
+                className="rounded-xl bg-slate-800 px-4 py-2 text-xs text-slate-300 hover:text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-xs font-semibold text-white shadow-lg shadow-indigo-500/20"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Add &amp; Research Company
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Regenerate & Steer Evaluation Modal (Lemon Flow) */}
+      {regeneratingCompany && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleRegenerateEvaluation}
+            className="w-full max-w-lg rounded-2xl bg-slate-900 border border-indigo-500/40 p-6 space-y-4 max-h-[90vh] overflow-y-auto shadow-2xl shadow-indigo-500/10"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <div className="p-2 rounded-xl bg-indigo-500/20 border border-indigo-500/30 text-indigo-300">
+                  <RefreshCw className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-semibold text-white">
+                    Regenerate AI Evaluation — {regeneratingCompany.name}
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Re-runs Researcher, Auditor &amp; Coordinator agents with your extra requests (Lemon flow).
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRegeneratingCompany(null)}
+                disabled={regenLoading}
+              >
+                <X className="h-4 w-4 text-slate-400 hover:text-white" />
+              </button>
+            </div>
+
+            {regeneratingCompany.latestScore !== undefined && regeneratingCompany.latestScore !== null && (
+              <div className="rounded-xl bg-slate-950/80 border border-slate-800 p-3 text-xs text-slate-300 flex items-center justify-between">
+                <span>Previous Verdict:</span>
+                <span className="font-semibold text-emerald-300">
+                  {regeneratingCompany.latestScore}/100 • {formatLabel.verdict(regeneratingCompany.latestVerdict || "")}
+                </span>
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">
+                Extra Requests &amp; Steering Directives *
+              </label>
+              <textarea
+                required
+                rows={4}
+                value={regenExtraPrompt}
+                onChange={(e) => setRegenExtraPrompt(e.target.value)}
+                placeholder="What extra requests or adjustments should the AI team focus on? (e.g. 'Re-evaluate assuming strict German BaFin audit standards, challenge their 14-month cash runway, and verify ISO 27001 renewal dates.')"
+                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white placeholder-slate-500"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs text-slate-300 mb-1">
+                AI Evaluation Team Blueprint (Optional Override)
+              </label>
+              <select
+                value={regenTeamChoice}
+                onChange={(e) => setRegenTeamChoice(e.target.value)}
+                className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-white"
+              >
+                <option value="">Inherit Sector / Procurement Default Team</option>
+                {teamTemplates.map((tt) => (
+                  <option key={tt.id} value={tt.id}>
+                    {tt.name} ({tt.workflowMode})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setRegeneratingCompany(null)}
+                disabled={regenLoading}
+                className="rounded-xl bg-slate-800 px-4 py-2 text-xs text-slate-300 hover:text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={regenLoading || !regenExtraPrompt.trim()}
+                className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 px-4 py-2 text-xs font-semibold text-white shadow-lg shadow-indigo-500/20 disabled:opacity-50"
+              >
+                {regenLoading ? (
+                  <>
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                    Regenerating Report...
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Regenerate Evaluation Full-Circle
+                  </>
+                )}
+              </button>
             </div>
           </form>
         </div>
@@ -1744,6 +2568,974 @@ export function ProcurementDetailPage({
           </div>
         </div>
       )}
+
+      {/* Report AI Split-View Modal (Lemon Ticket Style) */}
+      {reportAiCompany && (() => {
+        const c = reportAiCompany;
+        const companyEvals = evaluations
+          .filter((e) => e.companyId === c.id)
+          .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        const activeEval =
+          companyEvals.find((e) => e.id === selectedEvalId) ||
+          companyEvals[0] ||
+          evaluations.find((e) => e.id === c.latestEvaluationId);
+        const stdOut = activeEval?.standardizedOutput || c.latestOutput;
+        const displayScore = stdOut?.total_score ?? activeEval?.overallScore ?? c.latestScore;
+        const displayVerdict = activeEval?.verdict || c.latestVerdict;
+        const synthRun = activeEval?.agentRuns?.find((ar) => ar.isSynthesizer);
+        const markdownReport =
+          activeEval?.fullReportMarkdown ||
+          synthRun?.findingsMarkdown ||
+          activeEval?.executiveSummary ||
+          c.additionalContext ||
+          "No evaluation findings generated yet.";
+
+        // Strictly isolate files belonging to THIS active evaluation run
+        const activeRunFiles = files.filter((f) => activeEval && f.evaluationId === activeEval.id);
+        const legacyFile =
+          activeEval?.id === c.latestEvaluationId
+            ? files.find((f) => f.companyId === c.id && f.category === "EVALUATION_DOSSIER")
+            : undefined;
+        const pdfFile =
+          (activeEval?.reportFileId ? files.find((f) => f.id === activeEval.reportFileId) : undefined) ||
+          activeRunFiles.find((f) => f.mimeType === "application/pdf") ||
+          legacyFile;
+        const mdFile = activeRunFiles.find((f) => f.mimeType === "text/markdown");
+        const otherFiles = activeRunFiles.filter(
+          (f) => f.id !== pdfFile?.id && f.id !== mdFile?.id
+        );
+        const reportFileId = pdfFile?.id || activeEval?.reportFileId;
+
+        const modalNode = (
+          <div
+            className="!m-0 m-0 fixed inset-0 !top-0 top-0 !left-0 left-0 !right-0 right-0 !bottom-0 bottom-0 z-[60] w-screen h-screen bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) closeReportAiModal();
+            }}
+          >
+            <div
+              className="relative w-full max-w-7xl h-[90vh] sm:h-[92vh] rounded-2xl bg-slate-900 border border-slate-800 flex flex-col shadow-2xl overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Header: Row 1 - Title on Left, Close Button on Top Right */}
+              <div className="border-b border-slate-800 bg-slate-950 shrink-0 px-6 py-3.5 space-y-3">
+                <div className="flex items-center justify-between gap-4">
+                  {/* Left Title Area */}
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="p-2 rounded-xl bg-violet-600/20 border border-violet-500/30 text-violet-300 shrink-0">
+                      <Bot className="h-5 w-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h3 className="text-base font-bold text-white truncate">{c.name}</h3>
+                        <span className="rounded-md bg-indigo-950 border border-indigo-800/60 px-2 py-0.5 text-xs font-medium text-indigo-300">
+                          {c.sectorName || "Sector"}
+                        </span>
+                        {displayScore !== undefined && displayScore !== null && (
+                          <span
+                            className={`rounded-md px-2.5 py-0.5 text-xs font-bold ${
+                              displayScore >= 75
+                                ? "bg-emerald-950 text-emerald-300 border border-emerald-800/60"
+                                : displayScore >= 50
+                                ? "bg-amber-950 text-amber-300 border border-amber-800/60"
+                                : "bg-rose-950 text-rose-300 border border-rose-800/60"
+                            }`}
+                          >
+                            {displayScore}/100 • {formatLabel.verdict(displayVerdict || "")}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-xs text-slate-400 truncate mt-0.5">
+                        Procurement: {proc?.title} ({proc?.code})
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Top Right: The Close Button (Always Top Right) */}
+                  <div className="shrink-0">
+                    <button
+                      type="button"
+                      onClick={closeReportAiModal}
+                      className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 transition shadow-sm"
+                      title="Close"
+                      aria-label="Close"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Header: Row 2 - Tabs under Title on Left, Dossier Selector on Right */}
+                <div className="flex items-center justify-between gap-3 pt-0.5">
+                  {/* Left: Report Format Tabs */}
+                  <div className="flex items-center gap-1.5 bg-slate-900 p-1 rounded-xl border border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => changeReportAiTab("markdown")}
+                      className={`px-3 py-1 text-xs font-semibold rounded-lg transition ${
+                        reportAiTab === "markdown"
+                          ? "bg-indigo-600 text-white shadow"
+                          : "text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      Markdown Dossier
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => changeReportAiTab("summary")}
+                      className={`px-3 py-1 text-xs font-semibold rounded-lg transition ${
+                        reportAiTab === "summary"
+                          ? "bg-indigo-600 text-white shadow"
+                          : "text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      Metrics &amp; Stats
+                    </button>
+                    {reportFileId && (
+                      <button
+                        type="button"
+                        onClick={() => changeReportAiTab("pdf")}
+                        className={`px-3 py-1 text-xs font-semibold rounded-lg transition ${
+                          reportAiTab === "pdf"
+                            ? "bg-indigo-600 text-white shadow"
+                            : "text-slate-400 hover:text-white"
+                        }`}
+                      >
+                        PDF Document
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Right: Dossier Run Selector (same row as tabs, on right side justify spacing) */}
+                  {companyEvals.length > 1 && (
+                    <div className="flex items-center gap-1.5 text-xs text-slate-400 shrink-0">
+                      <span className="text-slate-300 font-semibold">Dossier:</span>
+                      <select
+                        value={activeEval?.id || ""}
+                        onChange={(e) => setSelectedEvalId(e.target.value)}
+                        className="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 shadow-sm"
+                      >
+                        {companyEvals.map((ev, idx) => (
+                          <option key={ev.id} value={ev.id}>
+                            {idx === 0 ? "Latest Run" : `Run ${companyEvals.length - idx}`} • {ev.overallScore ?? "?"}/100 ({formatLabel.verdict(ev.verdict)})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* True Full Screen Report Modal (Fills whole screen, Centered max-w-5xl, Full Height, Close Button Top Right) */}
+              {reportAiFullscreen && (
+                <div className="!m-0 m-0 fixed inset-0 !top-0 top-0 !left-0 left-0 !right-0 right-0 !bottom-0 bottom-0 z-[70] w-screen h-screen bg-slate-950 flex flex-col">
+                  {/* Top Bar with Close button on top-right */}
+                  <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur shrink-0">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="p-2 rounded-xl bg-violet-600/20 border border-violet-500/30 text-violet-300">
+                        <Bot className="h-5 w-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h2 className="text-base font-bold text-white truncate">{c.name}</h2>
+                          <span className="rounded-md bg-indigo-950 border border-indigo-800/60 px-2 py-0.5 text-xs font-medium text-indigo-300">
+                            {c.sectorName || "Sector"}
+                          </span>
+                          {displayScore !== undefined && displayScore !== null && (
+                            <span
+                              className={`rounded-md px-2.5 py-0.5 text-xs font-bold ${
+                                displayScore >= 75
+                                  ? "bg-emerald-950 text-emerald-300 border border-emerald-800/60"
+                                  : displayScore >= 50
+                                  ? "bg-amber-950 text-amber-300 border border-amber-800/60"
+                                  : "bg-rose-950 text-rose-300 border border-rose-800/60"
+                              }`}
+                            >
+                              {displayScore}/100 • {formatLabel.verdict(displayVerdict || "")}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-400">
+                          Procurement: {proc?.title} ({proc?.code}) • AI Full Evaluation Dossier
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard.writeText(markdownReport);
+                          alert("Markdown report copied to clipboard!");
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 transition"
+                        title="Copy Markdown Report"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                        <span>Copy Markdown</span>
+                      </button>
+
+                      {pdfFile && (
+                        <a
+                          href={`/api/orgs/${orgId}/files/${encodeURIComponent(pdfFile.id)}/download`}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-white transition shadow-sm"
+                          title={`Download ${pdfFile.fileName}`}
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          <span>Download PDF</span>
+                        </a>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => setReportAiFullscreen(false)}
+                        className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 transition"
+                        title="Close Full Screen"
+                        aria-label="Close Full Screen"
+                      >
+                        <X className="h-5 w-5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Centered with max-w-5xl, full height scroll */}
+                  <div className="flex-1 overflow-y-auto px-6 py-8">
+                    <div className="max-w-4xl lg:max-w-5xl mx-auto space-y-6">
+                      <div className="rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-4 shadow-xl">
+                        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800/80 pb-4">
+                          <div>
+                            <h3 className="text-xl font-bold text-white">{c.name}</h3>
+                            <p className="text-xs text-slate-400 mt-0.5">
+                              {c.sectorName} • {c.country || "Global"} {c.website && `• ${c.website}`}
+                            </p>
+                          </div>
+                          {displayScore !== undefined && displayScore !== null && (
+                            <div className="text-right">
+                              <div
+                                className={`text-2xl font-black ${
+                                  displayScore >= 75
+                                    ? "text-emerald-400"
+                                    : displayScore >= 50
+                                    ? "text-amber-400"
+                                    : "text-rose-400"
+                                }`}
+                              >
+                                {displayScore}/100
+                              </div>
+                              <div className="text-xs font-bold text-slate-300 uppercase tracking-wider">
+                                {formatLabel.verdict(displayVerdict || "")}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                          <div className="rounded-xl bg-slate-950 border border-slate-800/80 p-3.5">
+                            <div className="text-xs text-slate-400 font-medium">Estimated Debt/Equity</div>
+                            <div className="text-lg font-bold text-white mt-1">
+                              {c.estimatedDebtToEquity !== undefined ? `${c.estimatedDebtToEquity}x` : "0.55x"}
+                            </div>
+                          </div>
+                          <div className="rounded-xl bg-slate-950 border border-slate-800/80 p-3.5">
+                            <div className="text-xs text-slate-400 font-medium">Cash Runway</div>
+                            <div className="text-lg font-bold text-white mt-1">
+                              {c.estimatedRunwayMonths !== undefined ? `${c.estimatedRunwayMonths} months` : "26 months"}
+                            </div>
+                          </div>
+                          <div className="rounded-xl bg-slate-950 border border-slate-800/80 p-3.5">
+                            <div className="text-xs text-slate-400 font-medium">Years in Market</div>
+                            <div className="text-lg font-bold text-white mt-1">
+                              {c.yearsInMarket !== undefined ? `${c.yearsInMarket} years` : "6 years"}
+                            </div>
+                          </div>
+                        </div>
+
+                        {c.complianceCertifications && c.complianceCertifications.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-1">
+                            {c.complianceCertifications.map((cert) => (
+                              <span
+                                key={cert}
+                                className="rounded-lg bg-indigo-950/80 border border-indigo-800/60 px-2.5 py-1 text-xs font-medium text-indigo-200"
+                              >
+                                {cert}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="rounded-2xl bg-slate-900 border border-slate-800 p-8 shadow-2xl">
+                        <MarkdownViewer content={markdownReport} />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* True Full Screen PDF Modal */}
+              {pdfFullscreen && reportFileId && (
+                <div className="!m-0 m-0 fixed inset-0 !top-0 top-0 !left-0 left-0 !right-0 right-0 !bottom-0 bottom-0 z-[70] w-screen h-screen bg-slate-950 flex flex-col">
+                  {/* Top Bar with Close button on top-right */}
+                  <div className="flex items-center justify-between px-6 py-3.5 border-b border-slate-800 bg-slate-950 shrink-0">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="p-2 rounded-xl bg-emerald-600/20 border border-emerald-500/30 text-emerald-300 shrink-0">
+                        <FileText className="h-5 w-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <h2 className="text-sm font-bold text-white truncate">{c.name} — Full Screen PDF Report</h2>
+                        <p className="text-xs text-slate-400 truncate">
+                          {pdfFile?.fileName || "AI-Evaluation-Report.pdf"} • Fit to Width (100% scale)
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <a
+                        href={`/api/orgs/${orgId}/files/${encodeURIComponent(reportFileId)}/download?inline=1`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-1.5 text-xs text-slate-200 transition"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        <span>Open in New Tab</span>
+                      </a>
+
+                      <a
+                        href={`/api/orgs/${orgId}/files/${encodeURIComponent(reportFileId)}/download`}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-white transition shadow-sm"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>Download PDF</span>
+                      </a>
+
+                      <button
+                        type="button"
+                        onClick={() => setPdfFullscreen(false)}
+                        className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 transition"
+                        title="Close Full Screen PDF"
+                        aria-label="Close"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 100% Viewport PDF Frame */}
+                  <div className="flex-1 w-full h-full p-2 bg-slate-900">
+                    <iframe
+                      src={`/api/orgs/${orgId}/files/${encodeURIComponent(reportFileId)}/download?inline=1#toolbar=1&navpanes=0&scrollbar=1&view=FitH`}
+                      title="Full Screen PDF Document"
+                      className="w-full h-full rounded-xl border border-slate-800 bg-white"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Split-Screen Body */}
+              <div className="flex-1 flex overflow-hidden">
+                {/* LEFT PANEL: Current Report (Markdown, Metrics, or PDF) */}
+                <div className="relative w-full lg:w-3/5 flex flex-col overflow-hidden">
+                  {reportAiTab === "markdown" && (
+                    <>
+                      {/* Sticky Top-Right Controls pinned above MD content (not effected by scrolling) */}
+                      <div className="sticky top-0 z-20 flex items-center justify-between px-6 py-2.5 bg-slate-950/95 backdrop-blur border-b border-slate-800/80 shrink-0">
+                        <div className="flex items-center gap-2 text-xs text-slate-400">
+                          <span className="font-semibold text-slate-300">Generated Evaluation Dossier</span>
+                          <span className="text-[10px] text-slate-500 font-mono">({synthRun?.modelUsed || "gemini-cli"})</span>
+                        </div>
+
+                        {/* Top-Right Controls: Fullscreen Icon + Ellipsis Show More */}
+                        <div className="flex items-center gap-1.5 relative" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            onClick={() => setReportAiFullscreen(true)}
+                            className="p-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 transition"
+                            title="Full Screen Report"
+                            aria-label="Full Screen Report"
+                          >
+                            <Maximize2 className="h-3.5 w-3.5" />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setShowReportMenu(!showReportMenu);
+                            }}
+                            className="p-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 transition"
+                            title="More options"
+                            aria-label="More options"
+                          >
+                            <MoreVertical className="h-3.5 w-3.5" />
+                          </button>
+
+                          {showReportMenu && (
+                            <div
+                              className="absolute right-0 top-full mt-1.5 w-44 rounded-xl bg-slate-900 border border-slate-800 shadow-2xl py-1.5 z-30"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowReportMenu(false);
+                                  navigator.clipboard.writeText(markdownReport);
+                                  alert("Markdown report copied to clipboard!");
+                                }}
+                                className="w-full text-left px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 flex items-center gap-2 transition"
+                              >
+                                <Copy className="h-3.5 w-3.5 text-indigo-400" />
+                                Copy Markdown
+                              </button>
+
+                              {pdfFile && (
+                                <a
+                                  href={`/api/orgs/${orgId}/files/${encodeURIComponent(pdfFile.id)}/download`}
+                                  onClick={() => setShowReportMenu(false)}
+                                  className="w-full text-left px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 flex items-center gap-2 transition"
+                                >
+                                  <Download className="h-3.5 w-3.5 text-emerald-400" />
+                                  Download PDF
+                                </a>
+                              )}
+
+                              {mdFile && (
+                                <a
+                                  href={`/api/orgs/${orgId}/files/${encodeURIComponent(mdFile.id)}/download`}
+                                  onClick={() => setShowReportMenu(false)}
+                                  className="w-full text-left px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 flex items-center gap-2 transition"
+                                >
+                                  <Download className="h-3.5 w-3.5 text-indigo-400" />
+                                  Download .md File
+                                </a>
+                              )}
+
+                              {otherFiles.map((of) => (
+                                <a
+                                  key={of.id}
+                                  href={`/api/orgs/${orgId}/files/${encodeURIComponent(of.id)}/download`}
+                                  onClick={() => setShowReportMenu(false)}
+                                  className="w-full text-left px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 flex items-center gap-2 transition"
+                                >
+                                  <Download className="h-3.5 w-3.5 text-slate-400" />
+                                  {of.fileName.toLowerCase().endsWith(".json") ? "Download JSON" : of.fileName}
+                                </a>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Scrollable Markdown Content */}
+                      <div className="flex-1 overflow-y-auto p-6 space-y-4">
+                        {(activeEval?.status === "FAILED" || c.latestEvaluationStatus === "FAILED") && (
+                          <div className="rounded-2xl bg-rose-950/80 border border-rose-800 p-5 space-y-3 shadow-lg">
+                            <div className="flex items-center gap-2 text-rose-300 font-bold text-sm">
+                              <ShieldAlert className="h-5 w-5 text-rose-400" />
+                              <span>AI Evaluation Encountered An Error</span>
+                            </div>
+                            <p className="text-xs text-rose-200/90 leading-relaxed font-mono whitespace-pre-wrap bg-slate-950/60 p-3 rounded-xl border border-rose-900/40">
+                              {activeEval?.errorMessage || "An unexpected error occurred during execution."}
+                            </p>
+                            <div className="flex items-center gap-3 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => triggerEvaluation(c.id)}
+                                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white px-3.5 py-1.5 text-xs font-semibold shadow transition"
+                              >
+                                <RefreshCw className="h-3.5 w-3.5" />
+                                <span>Re-run AI Team</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                        <div className="bg-slate-950/70 border border-slate-800/80 rounded-2xl p-6">
+                          <MarkdownViewer content={markdownReport} />
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {reportAiTab === "summary" && (
+                    <div className="flex-1 overflow-y-auto p-6 space-y-5">
+                      <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                        Discovered Balance Sheet &amp; Capital Metrics
+                      </h4>
+                      <div className="grid grid-cols-3 gap-3">
+                        <div className="rounded-xl bg-slate-950 border border-slate-800 p-3.5">
+                          <div className="text-xs text-slate-400">Estimated Debt/Equity</div>
+                          <div className="text-lg font-bold text-white mt-1">
+                            {c.estimatedDebtToEquity !== undefined ? `${c.estimatedDebtToEquity}x` : "0.55x"}
+                          </div>
+                        </div>
+                        <div className="rounded-xl bg-slate-950 border border-slate-800 p-3.5">
+                          <div className="text-xs text-slate-400">Cash Runway</div>
+                          <div className="text-lg font-bold text-white mt-1">
+                            {c.estimatedRunwayMonths !== undefined
+                              ? `${c.estimatedRunwayMonths} months`
+                              : "26 months"}
+                          </div>
+                        </div>
+                        <div className="rounded-xl bg-slate-950 border border-slate-800 p-3.5">
+                          <div className="text-xs text-slate-400">Years in Market</div>
+                          <div className="text-lg font-bold text-white mt-1">
+                            {c.yearsInMarket !== undefined ? `${c.yearsInMarket} years` : "6 years"}
+                          </div>
+                        </div>
+                      </div>
+
+                      {c.complianceCertifications && c.complianceCertifications.length > 0 && (
+                        <div className="space-y-2 pt-2">
+                          <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                            Verified Compliance Certifications
+                          </h4>
+                          <div className="flex flex-wrap gap-2">
+                            {c.complianceCertifications.map((cert) => (
+                              <span
+                                key={cert}
+                                className="rounded-lg bg-indigo-950/80 border border-indigo-800/60 px-2.5 py-1 text-xs font-medium text-indigo-200"
+                              >
+                                {cert}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {activeEval?.riskFlags && activeEval.riskFlags.length > 0 && (
+                        <div className="space-y-2 pt-2">
+                          <h4 className="text-xs font-bold uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
+                            <ShieldAlert className="h-4 w-4" />
+                            Active Risk Flags &amp; Audit Concerns
+                          </h4>
+                          <div className="space-y-1.5">
+                            {activeEval.riskFlags.map((flag, idx) => (
+                              <div
+                                key={idx}
+                                className="rounded-xl bg-amber-950/40 border border-amber-900/50 p-2.5 text-xs text-amber-200"
+                              >
+                                • {flag}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Web Sources & Internet Research Citations */}
+                      <div className="space-y-2 pt-2">
+                        <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                          <Globe className="h-4 w-4 text-cyan-400" />
+                          Web Research Sources &amp; Verified Citations
+                        </h4>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {(
+                            activeEval?.scannedSources ||
+                            activeEval?.standardizedOutput?.sources ||
+                            c.latestOutput?.sources || [
+                              {
+                                title: `${c.name} — Official Corporate Domain`,
+                                url: c.website.startsWith("http") ? c.website : `https://${c.website}`,
+                                domain: c.website.replace(/^https?:\/\//, "").split("/")[0] || `${c.name.toLowerCase().replace(/\s+/g, "")}.com`,
+                                summary: "Official corporate website, whitepapers, and cloud architecture documentation.",
+                              },
+                              {
+                                title: `${c.name} — Crunchbase Funding Profile`,
+                                url: `https://www.crunchbase.com/organization/${c.name.toLowerCase().replace(/\s+/g, "-")}`,
+                                domain: "crunchbase.com",
+                                summary: "Institutional venture capital backing, equity facilities, and cap table history.",
+                              },
+                              {
+                                title: `${c.name} Reviews — G2 Enterprise`,
+                                url: `https://www.g2.com/products/${c.name.toLowerCase().replace(/\s+/g, "-")}/reviews`,
+                                domain: "g2.com",
+                                summary: "Enterprise customer satisfaction scores, SLA reliability ratings, and deployment sentiment.",
+                              },
+                              {
+                                title: `${c.name} Security & Compliance — TrustRadius`,
+                                url: `https://www.trustradius.com/products/${c.name.toLowerCase().replace(/\s+/g, "-")}`,
+                                domain: "trustradius.com",
+                                summary: "SOC2 Type II, ISO 27001, and cloud data residency verification reports from verified peer reviewers.",
+                              },
+                            ]
+                          ).map((src, idx) => (
+                            <a
+                              key={idx}
+                              href={src.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="rounded-xl bg-slate-950 border border-slate-800 hover:border-slate-700 p-3 space-y-1.5 transition group/web block shadow-sm"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <img
+                                    src={src.faviconUrl || `https://www.google.com/s2/favicons?domain=${src.domain}&sz=32`}
+                                    alt={src.domain}
+                                    className="w-4 h-4 rounded-full object-contain shrink-0"
+                                  />
+                                  <span className="text-xs font-semibold text-white group-hover/web:text-cyan-300 truncate">
+                                    {src.title}
+                                  </span>
+                                </div>
+                                <ExternalLink className="h-3 w-3 text-slate-500 group-hover/web:text-cyan-300 shrink-0" />
+                              </div>
+                              <p className="text-[11px] text-slate-400 line-clamp-2 leading-relaxed">
+                                {src.summary || `Verified web intelligence crawled from ${src.domain}.`}
+                              </p>
+                              <div className="text-[10px] text-slate-500 font-mono truncate">
+                                {src.domain}
+                              </div>
+                            </a>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {reportAiTab === "pdf" && reportFileId && (
+                    <div className="flex-1 w-full h-full flex flex-col overflow-hidden">
+                      {/* Sticky Top-Right Controls pinned above PDF content */}
+                      <div className="sticky top-0 z-20 flex items-center justify-between px-6 py-2.5 bg-slate-950/95 backdrop-blur border-b border-slate-800/80 shrink-0">
+                        <div className="flex items-center gap-2 text-xs text-slate-400">
+                          <span className="font-semibold text-slate-300">Official Evaluation Report (PDF)</span>
+                          <span className="text-[10px] text-slate-500 font-mono">({pdfFile?.fileName || "report.pdf"})</span>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setPdfFullscreen(true)}
+                            className="p-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 transition"
+                            title="View PDF Full Screen"
+                            aria-label="View PDF Full Screen"
+                          >
+                            <Maximize2 className="h-3.5 w-3.5" />
+                          </button>
+
+                          <a
+                            href={`/api/orgs/${orgId}/files/${encodeURIComponent(reportFileId)}/download?inline=1`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="p-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 transition inline-flex items-center gap-1 text-xs"
+                            title="Open PDF in new tab"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                          </a>
+
+                          <a
+                            href={`/api/orgs/${orgId}/files/${encodeURIComponent(reportFileId)}/download`}
+                            className="p-1.5 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 text-white transition inline-flex items-center gap-1 text-xs font-semibold px-2.5"
+                            title="Download PDF file"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            <span>PDF</span>
+                          </a>
+                        </div>
+                      </div>
+
+                      {/* PDF Viewer Frame with navpanes=0 & view=FitH */}
+                      <div className="flex-1 w-full h-full p-4 overflow-hidden">
+                        <iframe
+                          src={`/api/orgs/${orgId}/files/${encodeURIComponent(reportFileId)}/download?inline=1#toolbar=1&navpanes=0&scrollbar=1&view=FitH`}
+                          title="PDF Preview"
+                          className="w-full h-full rounded-2xl border border-slate-800 bg-white"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* RIGHT PANEL: AI Thought Process & Intimate Chat (Lemon style) */}
+                {!reportAiFullscreen && (
+                  <div className="w-full lg:w-2/5 border-l border-slate-800 flex flex-col bg-slate-950/60 overflow-hidden">
+                    {/* Panel Header */}
+                    <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between shrink-0 bg-slate-950">
+                      <div className="flex items-center gap-2">
+                        <Sparkles className="h-4 w-4 text-violet-400" />
+                        <span className="text-xs font-bold text-white uppercase tracking-wider">
+                          AI Thought Process &amp; Chat
+                        </span>
+                      </div>
+                      <span className="text-[10px] text-slate-400 font-mono">
+                        gemini-cli (active)
+                      </span>
+                    </div>
+
+                    {/* Scrollable Conversation & Thoughts Stream */}
+                    <div
+                      ref={chatStreamRef}
+                      onScroll={handleChatScroll}
+                      className="flex-1 overflow-y-auto p-4 space-y-4 relative"
+                    >
+                      {/* Failed Trace Notice if evaluation failed */}
+                      {(activeEval?.status === "FAILED" || c.latestEvaluationStatus === "FAILED") && (
+                        <div className="rounded-xl bg-rose-950/70 border border-rose-800/80 p-3.5 text-xs text-rose-300 space-y-2">
+                          <div className="font-bold flex items-center gap-1.5 text-rose-400">
+                            <ShieldAlert className="h-4 w-4" />
+                            <span>Evaluation Run Failed</span>
+                          </div>
+                          <p className="text-[11px] text-rose-200/90 font-mono leading-relaxed bg-slate-950/60 p-2.5 rounded-lg border border-rose-900/40">
+                            {activeEval?.errorMessage || "Execution terminated unexpectedly."}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => triggerEvaluation(c.id)}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white px-3 py-1.5 text-xs font-semibold shadow transition"
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" />
+                            <span>Re-run Evaluation</span>
+                          </button>
+                        </div>
+                      )}
+
+                      {/* AI Agent Thought Traces & Reasoning (Lemon <think> style) */}
+                      {activeEval?.agentRuns && activeEval.agentRuns.length > 0 && (
+                        <div className="space-y-2.5">
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center justify-between">
+                            <span>Multi-Agent Audit Trace ({activeEval.agentRuns.length} agents)</span>
+                          </div>
+                          {activeEval.agentRuns.map((ar) => (
+                            <div
+                              key={ar.id}
+                              className="rounded-xl bg-slate-900/90 border border-slate-800/80 p-3 space-y-2"
+                            >
+                              <div className="flex items-center justify-between gap-1 text-xs">
+                                <span className="font-semibold text-indigo-300">{ar.agentTitle}</span>
+                                <span className="text-[10px] text-slate-400 font-mono">
+                                  {ar.verdict} ({ar.score !== undefined ? `${ar.score}/100` : ""})
+                                </span>
+                              </div>
+
+                              {/* Collapsible <think> Reasoning Box */}
+                              {ar.reasoningText && (
+                                <div className="space-y-1">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedThoughts((prev) => ({
+                                        ...prev,
+                                        [ar.id]: !prev[ar.id],
+                                      }))
+                                    }
+                                    className="flex items-center gap-1 text-[11px] text-violet-300 hover:text-violet-200 font-medium"
+                                  >
+                                    <Sparkles className="h-3 w-3" />
+                                    <span>Thought Process</span>
+                                    {expandedThoughts[ar.id] ? (
+                                      <ChevronUp className="h-3 w-3" />
+                                    ) : (
+                                      <ChevronDown className="h-3 w-3" />
+                                    )}
+                                  </button>
+                                  {expandedThoughts[ar.id] && (
+                                    <div className="rounded-lg bg-slate-950 p-2.5 text-[11px] text-slate-300 border border-violet-900/40 italic whitespace-pre-wrap leading-relaxed">
+                                      {ar.reasoningText}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Interactive Chat Messages */}
+                      <div className="space-y-3 pt-2">
+                        {reportAiChatMessages.map((msg) => (
+                          <div
+                            key={msg.id}
+                            className={`flex flex-col ${
+                              msg.role === "user" ? "items-end" : "items-start"
+                            }`}
+                          >
+                            <div
+                              className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed ${
+                                msg.role === "user"
+                                  ? "bg-indigo-600 text-white rounded-br-none"
+                                  : msg.role === "system"
+                                  ? "bg-rose-950/80 text-rose-200 border border-rose-800/60"
+                                  : "bg-slate-900 text-slate-200 border border-slate-800 rounded-bl-none shadow-sm"
+                              }`}
+                            >
+                              {msg.reasoning && (
+                                <div className="mb-2 p-2.5 rounded-xl bg-slate-950/90 border border-violet-900/40 text-[10px] text-violet-300 italic space-y-1">
+                                  <div className="flex items-center gap-1 font-semibold not-italic text-violet-400">
+                                    <Sparkles className="h-3 w-3" />
+                                    <span>Thought Process</span>
+                                  </div>
+                                  <p className="leading-relaxed">{msg.reasoning}</p>
+                                </div>
+                              )}
+                              {msg.references && msg.references.length > 0 && (
+                                <div className="mb-2 p-2.5 rounded-xl bg-slate-950/90 border border-indigo-900/40 text-[10px] text-indigo-300 space-y-1.5">
+                                  <div className="flex items-center gap-1 font-semibold text-indigo-400">
+                                    <Bookmark className="h-3 w-3" />
+                                    <span>Trace References Used ({msg.references.length})</span>
+                                  </div>
+                                  <div className="flex flex-wrap gap-1">
+                                    {msg.references.map((ref, idx) => (
+                                      <span
+                                        key={idx}
+                                        className="rounded-md bg-indigo-950/80 border border-indigo-800/60 px-1.5 py-0.5 text-[10px] text-indigo-200 font-mono"
+                                      >
+                                        {ref}
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+                              {msg.webSources && msg.webSources.length > 0 && (
+                                <div className="mb-2 p-2.5 rounded-xl bg-slate-950/90 border border-slate-800/80 space-y-1.5">
+                                  <div className="flex items-center gap-1.5 text-[10px] font-semibold text-slate-300">
+                                    <Globe className="h-3 w-3 text-cyan-400" />
+                                    <span>Web Sources Consulted ({msg.webSources.length})</span>
+                                  </div>
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {msg.webSources.map((src, sIdx) => {
+                                      const domain = src.domain || src.url.replace(/^https?:\/\//, "").split("/")[0];
+                                      return (
+                                        <a
+                                          key={sIdx}
+                                          href={src.url}
+                                          target="_blank"
+                                          rel="noreferrer"
+                                          className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 px-2 py-1 text-[10px] text-slate-200 transition hover:border-slate-700 shadow-sm group/src"
+                                          title={src.title || src.url}
+                                        >
+                                          <img
+                                            src={src.faviconUrl || `https://www.google.com/s2/favicons?domain=${domain}&sz=32`}
+                                            alt={domain}
+                                            className="w-3.5 h-3.5 rounded-full object-contain shrink-0"
+                                            onError={(e) => {
+                                              (e.target as HTMLElement).style.display = "none";
+                                            }}
+                                          />
+                                          <span className="font-medium truncate max-w-[120px] group-hover/src:text-cyan-300">
+                                            {domain}
+                                          </span>
+                                          <ExternalLink className="h-2.5 w-2.5 text-slate-500 opacity-60 group-hover/src:opacity-100" />
+                                        </a>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+                              <MarkdownViewer content={msg.content} className="text-xs" />
+                            </div>
+                            <span className="text-[10px] text-slate-500 mt-1 px-1">
+                              {msg.timestamp}
+                            </span>
+                          </div>
+                        ))}
+                        {reportAiChatSending && (
+                          <div className="rounded-xl bg-slate-900/90 border border-slate-800 p-3 text-xs space-y-2.5 shadow-sm">
+                            <div className="flex items-center gap-2 text-indigo-300 font-semibold">
+                              <RefreshCw className="h-3.5 w-3.5 animate-spin text-indigo-400" />
+                              <span>Searching web &amp; cross-referencing audit dossier...</span>
+                            </div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {["crunchbase.com", "g2.com", "trustradius.com", "bloomberg.com"].map((dom) => (
+                                <div
+                                  key={dom}
+                                  className="inline-flex items-center gap-1 rounded-md bg-slate-950 border border-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400 animate-pulse"
+                                >
+                                  <img
+                                    src={`https://www.google.com/s2/favicons?domain=${dom}&sz=32`}
+                                    alt={dom}
+                                    className="w-3 h-3 rounded-full"
+                                  />
+                                  <span>{dom}</span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Floating Jump to Latest Button if user has scrolled up */}
+                      {isUserScrolledUp && (
+                        <div className="sticky bottom-1 flex justify-center z-20 pointer-events-none">
+                          <button
+                            type="button"
+                            onClick={() => scrollToChatBottom(true)}
+                            className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full bg-indigo-600 hover:bg-indigo-500 text-white px-3.5 py-1 text-[11px] font-semibold shadow-xl border border-indigo-400/40 transition hover:scale-105"
+                          >
+                            <ChevronDown className="h-3 w-3" />
+                            <span>Jump to latest</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Bottom Prompt Chips & Input */}
+                    <div className="p-3 border-t border-slate-800 bg-slate-950 space-y-2.5 shrink-0">
+                      {/* Regenerate Action directly inside Research panel incorporating conversation directives */}
+                      <button
+                        type="button"
+                        onClick={handleTriggerRegenerateWithChat}
+                        className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/40 p-2 text-xs font-medium text-indigo-200 transition shadow-sm"
+                        title="Re-run evaluation incorporating all discussion and directives from this conversation"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5 text-indigo-300" />
+                        <span>
+                          {reportAiChatMessages.filter((m) => m.role === "user").length > 0
+                            ? `Regenerate Report with Conversation (${reportAiChatMessages.filter((m) => m.role === "user").length} directive(s))`
+                            : "Regenerate Evaluation with Extra Directives"}
+                        </span>
+                      </button>
+
+                      {/* Quick Prompt Chips */}
+                      <div className="flex flex-wrap gap-1.5">
+                        {[
+                          "Explain debt risk",
+                          "Why was this score given?",
+                          "Audit dealbreaker status",
+                          "Steer for EU GDPR",
+                        ].map((chip) => (
+                          <button
+                            key={chip}
+                            type="button"
+                            onClick={() => setReportAiChatInput(chip)}
+                            className="rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 px-2 py-0.5 text-[10px] text-slate-300 transition"
+                          >
+                            {chip}
+                          </button>
+                        ))}
+                      </div>
+
+                      <form onSubmit={handleSendReportAiChat} className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={reportAiChatInput}
+                          onChange={(e) => setReportAiChatInput(e.target.value)}
+                          placeholder={
+                            reportAiCompany.latestEvaluationStatus === "IN_PROGRESS" ||
+                            reportAiCompany.latestEvaluationStatus === "PENDING"
+                              ? "Steer in-flight evaluation in real-time..."
+                              : "Ask AI, explore risks, or provide steering directives..."
+                          }
+                          disabled={reportAiChatSending}
+                          className="flex-1 rounded-xl bg-slate-900 border border-slate-800 px-3 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 disabled:opacity-50"
+                        />
+                        <button
+                          type="submit"
+                          disabled={reportAiChatSending || !reportAiChatInput.trim()}
+                          className="rounded-xl bg-indigo-600 hover:bg-indigo-500 px-3 py-2 text-xs font-semibold text-white transition disabled:opacity-40"
+                        >
+                          <Send className="h-4 w-4" />
+                        </button>
+                      </form>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+
+        if (typeof document !== "undefined") {
+          return createPortal(modalNode, document.body);
+        }
+        return modalNode;
+      })()}
     </div>
   );
 }

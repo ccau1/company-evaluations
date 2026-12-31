@@ -178,6 +178,59 @@ export function ModelsPage({ orgId, can }: Props) {
               type="button"
               onClick={() =>
                 setEditing({
+                  name: "gemini-2.5-flash",
+                  provider: "gemini",
+                  modelId: "gemini-2.5-flash",
+                  baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+                  apiKey: "",
+                  reasoningEffort: "medium",
+                  costTier: "fast_economy",
+                  enabled: true,
+                })
+              }
+              className="inline-flex items-center gap-1.5 rounded-xl bg-sky-950/80 hover:bg-sky-900/80 border border-sky-700/70 px-3 py-2 text-xs font-semibold text-sky-200"
+            >
+              <Cpu className="h-3.5 w-3.5 text-sky-300" /> + Gemini (API / CLI)
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setEditing({
+                  name: "grok-2-latest",
+                  provider: "grok",
+                  modelId: "grok-2-latest",
+                  baseUrl: "https://api.x.ai/v1",
+                  apiKey: "",
+                  reasoningEffort: "medium",
+                  costTier: "balanced",
+                  enabled: true,
+                })
+              }
+              className="inline-flex items-center gap-1.5 rounded-xl bg-violet-950/80 hover:bg-violet-900/80 border border-violet-700/70 px-3 py-2 text-xs font-semibold text-violet-200"
+            >
+              <Brain className="h-3.5 w-3.5 text-violet-300" /> + Grok (API / CLI)
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setEditing({
+                  name: "copilot-cli",
+                  provider: "copilot-cli",
+                  modelId: "auto",
+                  apiKey: "",
+                  reasoningEffort: "medium",
+                  costTier: "balanced",
+                  enabled: true,
+                })
+              }
+              className="inline-flex items-center gap-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 px-3 py-2 text-xs font-medium text-purple-200"
+            >
+              <Cpu className="h-3.5 w-3.5 text-purple-300" /> + Copilot CLI
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setEditing({
                   name: "gpt-4o-mini-researcher",
                   provider: "openai",
                   modelId: "gpt-4o-mini",
@@ -470,14 +523,25 @@ export function ModelsPage({ orgId, can }: Props) {
               />
             </div>
             <div>
-              <label className="block text-xs text-slate-300 mb-1">API Key</label>
+              <label className="block text-xs text-slate-300 mb-1">
+                API Key {editing.provider?.endsWith("-cli") ? "(Optional for CLI tools)" : ""}
+              </label>
               <input
                 type="password"
                 value={editing.apiKey || ""}
                 onChange={(e) => setEditing({ ...editing, apiKey: e.target.value })}
-                placeholder={editing.hasApiKey ? "Leave blank to keep existing key" : "sk-... or TypeSafe Jev key"}
+                placeholder={
+                  editing.hasApiKey
+                    ? "Leave blank to keep existing key"
+                    : editing.provider?.endsWith("-cli")
+                    ? "CLI uses local binary authentication (gemini / grok / copilot)"
+                    : "Leave blank to inherit from env (GEMINI_API_KEY, XAI_API_KEY, GITHUB_TOKEN)"
+                }
                 className="w-full rounded-xl bg-slate-950 border border-slate-800 px-3 py-2 text-sm text-white"
               />
+              <p className="text-[10px] text-slate-500 mt-1">
+                OpenAI-compatible endpoints (Gemini, Grok, Copilot) automatically authenticate via Bearer token or environment variables.
+              </p>
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <button

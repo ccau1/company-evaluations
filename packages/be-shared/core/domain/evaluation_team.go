@@ -595,12 +595,22 @@ type StandardizedStatItem struct {
 	Stat  string `json:"stat"`
 }
 
+// ScannedSource represents a verified website or regulatory source scanned by the AI research team.
+type ScannedSource struct {
+	Title      string `json:"title"`
+	URL        string `json:"url"`
+	Domain     string `json:"domain"`
+	FaviconURL string `json:"faviconUrl,omitempty"`
+	Summary    string `json:"summary,omitempty"`
+}
+
 // StandardizedEvaluationOutput standardizes the AI team's final company card output while keeping stats and labels dynamic.
 type StandardizedEvaluationOutput struct {
 	TotalScore int                    `json:"total_score"`
 	Stats      []StandardizedStatItem `json:"stats"`
 	Labels     []string               `json:"labels"`
 	Synopsis   string                 `json:"synopsis"`
+	Sources    []ScannedSource        `json:"sources,omitempty"`
 }
 
 type CompiledAgentTask struct {
@@ -685,12 +695,36 @@ type EvaluationRun struct {
 	ExecutiveSummary        string                        `json:"executiveSummary,omitempty"`
 	StandardizedOutput      *StandardizedEvaluationOutput `json:"standardizedOutput,omitempty"`
 	RiskFlags               []string                      `json:"riskFlags"`
-	ReportFileID            string               `json:"reportFileId,omitempty"`
-	ErrorMessage            string               `json:"errorMessage,omitempty"`
+	SteeringNotes           []string                      `json:"steeringNotes,omitempty"`
+	ExtraPrompt             string                        `json:"extraPrompt,omitempty"`
+	FullReportMarkdown      string                        `json:"fullReportMarkdown,omitempty"`
+	ScannedSources          []ScannedSource               `json:"scannedSources,omitempty"`
+	ReportFileID            string                        `json:"reportFileId,omitempty"`
+	ErrorMessage            string                        `json:"errorMessage,omitempty"`
 	CreatedBy               string               `json:"createdBy"`
 	StartedAt               *time.Time           `json:"startedAt,omitempty"`
 	CompletedAt             *time.Time           `json:"completedAt,omitempty"`
 	CreatedAt               time.Time            `json:"createdAt"`
 	UpdatedAt               time.Time            `json:"updatedAt"`
 	AgentRuns               []EvaluationAgentRun `json:"agentRuns,omitempty"`
+}
+
+type EvaluationReportFile struct {
+	FileName string `json:"fileName"`
+	MimeType string `json:"mimeType"`
+	Category string `json:"category"`
+	Content  string `json:"content"`
+}
+
+type EvaluationIngestPayload struct {
+	TotalScore             *int                   `json:"total_score"`
+	Verdict                string                 `json:"verdict"`
+	EligibilityRecommended *bool                  `json:"eligibility_recommended"`
+	Stats                  map[string]string      `json:"stats"`
+	Labels                 []string               `json:"labels"`
+	Synopsis               string                 `json:"synopsis"`
+	RiskFlags              []string               `json:"risk_flags"`
+	ScannedSources         []ScannedSource        `json:"scanned_sources,omitempty"`
+	FullReport             string                 `json:"full_report"`
+	ReportFiles            []EvaluationReportFile `json:"report_files"`
 }

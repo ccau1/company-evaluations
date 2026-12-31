@@ -57,6 +57,10 @@ func NewModelManager(repo ports.ModelRepository, llm ports.LLMClientPort) *Model
 	return &ModelManager{repo: repo, llm: llm}
 }
 
+func (m *ModelManager) LLM() ports.LLMClientPort {
+	return m.llm
+}
+
 // ListWithBuiltins returns org models merged with the built-in deterministic fallback model.
 func (m *ModelManager) ListWithBuiltins(ctx context.Context, orgID string) ([]domain.ModelConfig, error) {
 	persisted, err := m.repo.ListModels(ctx, orgID)
@@ -164,6 +168,11 @@ func (m *ModelManager) ResolveForSlotWithHierarchy(
 		}
 	}
 
+	for _, item := range all {
+		if item.Enabled && (item.Provider == "gemini-cli" || item.ID == "mdl_gemini_cli_"+orgID) {
+			return item, "GEMINI_CLI_DEFAULT", nil
+		}
+	}
 	for _, item := range all {
 		if item.Enabled && !item.IsBuiltin {
 			return item, "ORG_FIRST_ENABLED", nil
